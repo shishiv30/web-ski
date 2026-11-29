@@ -1,0 +1,1 @@
+{ "name": "web-ski", "private": true, "type": "module", "scripts": { "start": "python3 -m http.server -d web 8080", "eval": "node tools/eval_pose.mjs", "check": "tools/check_clean.sh" } }

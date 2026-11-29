@@ -1,0 +1,187 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ski Run Analyzer</title>
+<link rel="stylesheet" href="css/app.css">
+</head>
+<body>
+<header>
+  <div class="row">
+    <h1>⛷ <span>SKI</span>·TELEMETRY Ski Run Analyzer</h1>
+    <span id="status" class="status">Loading pose model…</span>
+    <span class="spacer"></span>
+    <button class="primary" id="btnOpen">Open video</button>
+    <input type="file" id="file" accept="video/*" hidden>
+    <button id="btnDir" hidden title="Grant access to the video folder once: the same-name json loads automatically when the video opens, and exports save right next to the video">📁 Grant video folder</button>
+    <button id="btnImport">Import metadata</button>
+    <input type="file" id="fileMeta" accept=".json,application/json" hidden>
+    <button id="btnJson" disabled>Export metadata (JSON)</button>
+    <button id="btnCsv" disabled>Export CSV</button>
+  </div>
+  <div class="row">
+    <button id="btnPlay" disabled>▶ Play</button>
+    <button id="btnPrev" disabled title="Previous frame (←)">◀︎ Frame</button>
+    <button id="btnNext" disabled title="Next frame (→)">Frame ▶︎</button>
+    <select id="rate"><option>0.25</option><option>0.5</option><option selected>1</option></select>
+    <span class="sep"></span>
+    <button id="btnLock" disabled>🎯 Select target</button>
+    <button id="btnSlope" disabled>📐 Calibrate slope</button>
+    <button id="btnDash" class="on" title="Show / hide dashboard (D)">📊 Dashboard</button>
+    <button id="btnFull" title="Fullscreen (F)">⛶ Fullscreen</button>
+    <label class="c" title="Language of the dashboard and overlay fields">🌐 <select id="lang"></select></label>
+    <span class="sep"></span>
+    <label class="c">FPS <input type="number" id="fps" value="30" step="0.01" min="1" max="480"></label>
+    <label class="c">Step <select id="step"><option value="1">Every frame</option><option value="2">Every 2</option><option value="3">Every 3</option><option value="5">Every 5</option></select></label>
+    <label class="c">Min size <input type="number" id="minFrac" value="5" step="0.5" min="0" max="50">% of height</label>
+    <label class="c">Height <input type="number" id="height" value="1.75" step="0.05" min="1" max="2.3">m</label>
+    <label class="c">Ambient wind <input type="number" id="ambient" value="2" step="0.5" min="-20" max="20">m/s</label>
+    <span class="sep"></span>
+    <button class="primary" id="btnRun" disabled>⚡ Analyze all</button>
+    <button id="btnRunFrom" disabled title="Re-track from the current frame onward (you can re-select the target first)">↻ Re-analyze from here</button>
+    <button id="btnRunBox" disabled title="Re-detect only the frames covered by your boxes / skeleton keyframes that have no accepted detection yet, searching inside your box. Your keyframes and boxes are not changed">▣ Re-detect in boxes</button>
+    <button class="danger" id="btnStop" disabled>■ Stop</button>
+    <div class="prog"><div class="bar"><i id="barI"></i></div><span id="progT">--</span></div>
+  </div>
+</header>
+
+<main>
+  <section>
+    <div class="stagewrap" id="stagewrap">
+      <div class="stage" id="stage">
+        <video id="video" playsinline muted preload="auto"></video>
+        <canvas id="overlay"></canvas>
+        <div class="dash" id="dash">
+          <div class="dh"><b>⛷ <span data-i18n="TELEMETRY">TELEMETRY</span></b><em id="dFrame">F --</em></div>
+          <canvas id="dSpeed"></canvas>
+          <div class="ds" id="dStats"></div>
+          <canvas id="dRadar"></canvas>
+        </div>
+      </div>
+      <div class="hint" id="hint">Drag a box around the skier</div>
+      <div class="drop" id="drop">
+        <b>Drop or open a ski video</b>
+        <span>Supports 4K (MP4 / MOV) · Everything runs locally in your browser, nothing is uploaded</span>
+        <span>Workflow: select target → analyze all (builds per-frame metadata) → play back the data</span>
+      </div>
+    </div>
+    <div class="scrub" id="scrub">
+      <div class="sbar"><canvas id="scrubBg"></canvas><input type="range" id="scrubR" min="0" max="0" value="0" step="1" disabled></div>
+      <div class="srow">
+        <span class="t" id="scrubT">--:--.- · F --</span>
+        <span class="hv" id="scrubH"></span>
+        <button id="gapPrev" disabled title="Previous gap with no data ([)">⏮ Previous gap</button>
+        <button id="gapNext" disabled title="Next gap with no data (])">Next gap ⏭</button>
+        <button id="gapTodo" disabled title="Next gap not yet annotated (\)">⏩ Next unfinished</button>
+        <span id="gapInfo"></span>
+        <span class="spacer"></span>
+        <span class="legend"><span><i style="background:#22d3ee"></i>Detected</span><span><i style="background:#fbbf24"></i>Too small</span><span><i style="background:#ef4444"></i>No data</span><span><i style="background:#e879f9"></i>Box</span><span><i style="background:#a3e635"></i>Slope keyframe</span><span><i style="background:#ffffff"></i>Pose edit</span><span><i style="background:#fb923c"></i>Sudden change</span></span>
+      </div>
+    </div>
+    <div class="panel cal" style="margin-top:12px">
+      <h3><span>Trail settings · Annotations CALIBRATION</span><em id="calInfo"></em></h3>
+      <div class="row">
+        <label class="c">Trail <input type="text" id="cTrail"></label>
+        <label class="c">Length <input type="number" id="cMi" step="0.05" min="0.1"> mi</label>
+        <label class="c">Vertical drop <input type="number" id="cDrop" step="10" placeholder="unknown"> m</label>
+        <label class="c">Run range F <input type="number" id="cStart" min="0"> – F <input type="number" id="cEnd" min="0"></label>
+        <button id="bStart">Start = current frame</button><button id="bEnd">End = current frame</button>
+      </div>
+      <div class="row">
+        <label class="c">Speed source <select id="cCal"><option value="gps">Camera GPS · as measured</option><option value="trail">Camera GPS · scaled to trail length</option></select></label>
+        <label class="c">Max accel <input type="number" id="cAmax" step="0.05" min="0.1"> g</label>
+        <label class="c">Avg slope without GPS <input type="number" id="cSlope" step="0.5"> °</label>
+        <label class="c">Slope range <input type="number" id="cSmin" step="0.5"> – <input type="number" id="cSmax" step="0.5"> °</label>
+        <label class="c">Max lean <input type="number" id="cLean" step="5"> °</label>
+        <label class="c">Lens horizontal FOV <input type="number" id="cFov" step="1"> °</label>
+        <label class="c">Skier speed <select id="cKid"><option value="size">Camera GPS + distance change (size)</option><option value="gps">Camera GPS only</option></select></label>
+        <label class="c">Camera height <input type="number" id="cCamH" step="0.1" min="0.5" max="3"> m</label>
+        <label class="c">Lens <select id="cLens"><option value="wide">Wide / SuperView (fisheye)</option><option value="linear">Linear (no distortion)</option></select></label>
+      </div>
+      <div class="row">
+        <label class="c">Slope keyframe <input type="number" id="kSlope" step="0.5" placeholder="°"></label><button id="bKSlope">+ Add at current frame</button>
+        <label class="c">Speed keyframe <input type="number" id="kSpeed" step="1" min="0" placeholder="km/h"></label><button id="bKSpeed" title="The skier's speed at the current frame. Before GPS it sets the camera speed (minus the size-based distance change); where GPS exists it is an offset correction fading over ±5 s">+ Add at current frame</button>
+        <button id="bKBox">🎯 Select target → save as box</button>
+        <span class="annlist" id="annList"></span>
+      </div>
+      <div class="row"><span class="kv" id="calKv"></span></div>
+    </div>
+    <div class="panel pose" style="margin-top:12px">
+      <h3><span>Skeleton correction POSE EDIT</span><em id="poseInfo"></em></h3>
+      <div class="row">
+        <span class="c" title="Anatomy rules applied to detected / in-between frames (never to your keyframes). Check them with: node tools/eval_pose.mjs your.json">Pose rules:</span>
+        <label class="c" title="Seen from behind, the heel is lower than the toe; feet that break it are rebuilt from the ankle with your typical foot shape"><input type="checkbox" id="rFeet"> Heel below toe</label>
+        <label class="c" title="Hip above knee above ankle; a leg that breaks it on a raw detection is ignored for that frame"><input type="checkbox" id="rLegs"> Hip › knee › ankle</label>
+        <label class="c" title="Side view: the side the skier faces is lower; used to settle left/right. Off by default (it did not help in tests)"><input type="checkbox" id="rSide"> Side: facing side lower</label>
+        <label class="c" title="Also check the final smoothed / interpolated skeleton"><input type="checkbox" id="rPost"> Final check</label>
+        <label class="c" title="Pose prior from tools/pose_rules.mjs --out prior.json (typical foot shape learned from your annotations)">Prior <input type="file" id="rPrior" accept=".json"></label>
+      </div>
+      <div class="row">
+        <button id="pEdit" disabled title="Enter / exit skeleton editing (E)">🦴 Edit skeleton</button>
+        <label class="c"><input type="checkbox" id="pChain" checked> Move child joints</label>
+        <label class="c">Influence ± <input type="number" id="pRange" step="0.1" min="0" max="3"> s</label>
+        <label class="c">Nudge step <select id="pStep"><option value="1">1 px</option><option value="3" selected>3 px</option><option value="10">10 px</option></select></label>
+        <button id="pSwap" title="Use when detection swapped left and right">⇄ Swap L/R</button>
+        <button id="pCopy" title="Copy the pose of the previous corrected frame to this frame (aligned at the hips)">⎘ Copy previous edit</button>
+        <button id="pReset">↺ Reset frame</button>
+        <span class="c" title="Scale the whole skeleton around the selected joint (or the hips if none is selected). Shortcuts - / =, Shift for bigger steps; scroll wheel on the close-up, Alt+wheel on the video">Scale
+          <button id="pZoomOut">⊖</button><button id="pZoomIn">⊕</button></span>
+      </div>
+      <div class="pg" id="pGroups"></div>
+      <div class="row">
+        <span class="kv" id="pSel">No joint selected</span>
+        <span class="nudge"><button data-dx="-1" data-dy="0" title="←">←</button><button data-dx="0" data-dy="-1" title="↑">↑</button><button data-dx="0" data-dy="1" title="↓">↓</button><button data-dx="1" data-dy="0" title="→">→</button></span>
+        <span class="kv" id="pAngles"></span>
+      </div>
+      <div class="row"><span class="annlist" id="poseList"></span></div>
+      <div class="row" style="margin-top:6px">
+        <b style="color:#fb923c;font-size:12px">⚠ Sudden changes</b><span class="kv" id="jmpInfo"></span>
+        <button id="jPrev" title="Previous (Shift+J)">⏮ Previous</button><button id="jNext" title="Next">Next ⏭</button><button id="jTodo" title="Next unresolved (J)">⏩ Next unresolved</button><button id="jRedo" title="Re-detect sudden changes from the current (corrected) data; the list will update">⟳ Re-detect</button>
+      </div>
+      <div class="row"><span class="annlist" id="jmpList" style="max-height:150px;overflow:auto"></span></div>
+      <div class="note">
+        <b>How to:</b> click "Edit skeleton" (or press E) → drag joints on the video (cyan = left, orange = right).
+        Plain drag = that joint (with "Move child joints" on, the elbow carries the wrist and the knee carries the ankle); <b>Shift+drag</b> = whole group (head / torso / left arm…); <b>Alt+drag</b> = move the whole skeleton.
+        With a joint selected, <b>arrow keys</b> nudge it (Shift ×3), <b>Tab</b> selects the next joint, <b>, / .</b> step one frame (Shift ×10), <b>Esc</b> deselects / exits.
+        Edits spread smoothly, as an offset from the original detection, to frames within ± influence; frames with no skeleton get a default pose fitted to the box for you to adjust.
+      </div>
+    </div>
+  </section>
+
+
+  <div class="bottom">
+    <div class="duo" style="grid-template-columns:minmax(0,1fr)">
+      <div class="panel">
+        <h3><span>Close-up (zoomed source) ⟷ Avatar · Center of mass BALANCE</span><em id="avInfo"></em></h3>
+        <div class="avgrid">
+          <div class="zwrap" id="zwrap"><canvas id="zoom" title="Click to edit the skeleton; while editing you can drag joints right here"></canvas></div>
+          <canvas id="avatar"></canvas>
+        </div>
+      </div>
+    </div>
+    <div class="panel">
+      <h3><span>Full timeline · click to jump</span>
+        <span class="legend"><span><i style="background:var(--det)"></i>Detected</span><span><i style="background:var(--interp)"></i>Interpolated</span><span><i style="background:var(--none)"></i>No data</span></span></h3>
+      <canvas id="timeline"></canvas>
+    </div>
+    <div class="panel">
+      <h3><span>Per-frame data FRAME LOG</span><em id="tblInfo"></em></h3>
+      <div class="tablewrap">
+        <table>
+          <thead><tr><th data-i18n="Frame">Frame</th><th data-i18n="Time">Time</th><th data-i18n="Source">Source</th><th data-i18n="Speed" data-u=" km/h">Speed km/h</th><th data-i18n="Camera speed" data-u=" km/h">Camera speed km/h</th><th data-i18n="Gap" data-u=" m">Gap m</th><th data-i18n="Slope" data-u=" °">Slope °</th><th data-i18n="Lean" data-u=" °">Lean °</th><th data-i18n="Fore-aft lean" data-u=" °">Fore-aft lean °</th><th data-i18n="Fore-aft" data-u=" cm">Fore-aft cm</th><th data-i18n="Turn">Turn</th><th data-i18n="Hardness">Hardness</th><th data-i18n="Complexity">Complexity</th><th data-i18n="Wind" data-u=" m/s">Wind m/s</th><th>G</th><th data-i18n="Distance" data-u=" m">Distance m</th><th data-i18n="Skier height" data-u=" px">Skier height px</th></tr></thead>
+          <tbody id="tbody"></tbody>
+        </table>
+      </div>
+    </div>
+    <div class="note">
+      <b>How it works:</b> "Analyze all" locates the skier in every frame and detects 33 body landmarks, building the metadata. Once a target is locked, detection runs on a zoomed crop around it, so small, distant skiers are still found.
+      Frames with no detection, or where the skier is below the size threshold, are <b>linearly interpolated</b> from reliable neighbours (marked "Interp" in the table).
+      Speed, slope and lean are computed and smoothed offline from the metadata and read back during playback. Wind cannot be measured from video, so the felt wind is <b>skier speed + ambient wind</b>. Skier speed = camera speed (GoPro GPS) + how fast the camera→skier distance changes. Distance comes from the skier's apparent size (bigger = closer) with the lens model; its scale is calibrated from the camera height (feet sit atan(height / distance) below the direction of travel). Skier shrinking = pulling away = faster than the camera. Speed keyframes (Trail settings → Speed keyframe) set the skier's speed at a frame: before the first GPS fix they set the camera speed (default 15 km/h at the run start); where GPS exists they shift the speed by an offset that fades over ±5 s. In the timeline the dashed grey line is the camera's speed; Gap m in the table is the distance. Treat the data as an estimate.
+    </div>
+  </div>
+</main>
+
+<script type="module" src="js/app.js"></script>
+</body>
+</html>
