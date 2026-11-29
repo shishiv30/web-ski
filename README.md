@@ -158,8 +158,9 @@ This is the final video, `run_final_bgm.mp4`.
 What makes it fast:
 
 - **No video decoding** while drawing: the layer depends only on the metadata.
-- **Parallel**: one worker and one encoder per core (`-j`). On 12 cores, 4K: 14.6 fps, against ~5 fps drawing frames
-  one by one inside the video loop.
+- **Parallel**: one worker and one encoder per core (`-j`). On 12 cores, a 5.3K GoPro run (346 s, 10374 frames,
+  4K output) draws its layer in 9.2 min (18.8 fps), against ~5 fps drawing frames one by one inside the video loop.
+  The composite then takes 3.3 min (1.7× real time).
 - **Incremental**: each chunk is named by a hash of everything it is drawn from. After you fix a few keyframes and
   re-export, only the affected chunks are redrawn. `--dry-run` lists them; editing one frame redraws 2 of 35 chunks.
 - **Cheap composite**: hardware decode and encode. The camera sound is copied untouched unless you mix music.
