@@ -11,7 +11,7 @@ metadata (see [Privacy](#privacy)).
 
 ```
 web/        analyzer page: open a video, detect, annotate, export metadata (no build step)
-pipeline/   Python tools: tracking, pose for long 4K files, GoPro telemetry, overlay layer, composite, colour grade, music edit
+pipeline/   Python tools: tracking, pose for long 4K files, GoPro telemetry, overlay layer, composite, colour grade, music edit, intro, music mix
 tools/      pose-rule report (learns from your annotations), held-out solver evaluation, repo clean check
 ```
 
@@ -177,6 +177,25 @@ Optional extras:
   Then composite with `--base run_graded.mp4`.
 - Beat-synced highlight edit with a virtual follow camera and slow motion: `uv run pipeline/beats.py music.mp3`, then
   `uv run pipeline/edit.py run.MP4 --music music.mp3 [--length 230] plan|render`.
+- Screen-recording intro: record your screen while the analyzer page plays the run, then let the recording turn
+  seamlessly into the final video. `measure` finds where the video sits in the recording and the time offset, then
+  `render` glides the recording onto the final and crossfades:
+
+  ```bash
+  uv run pipeline/intro.py run_final.mp4 --rec screen.mov measure
+  ```
+
+  ```bash
+  uv run pipeline/intro.py run_final.mp4 --rec screen.mov render --from 36 --to 42
+  ```
+
+  The second command writes a test clip of the switch; drop `--from` / `--to` for the whole thing (`run_final_intro.mp4`).
+  `--cut` picks the moment of the switch (default: the end of the recording).
+- Music onto any finished video (for example the intro version), with the camera sound back to 100 % after the music:
+
+  ```bash
+  uv run pipeline/mix.py run_final_intro.mp4 --bgm music.mp3 --bgm-vol 0.2 --cam-vol 0.8 --from 14 --fade 3
+  ```
 
 ## Metadata format (`<video>.json`)
 

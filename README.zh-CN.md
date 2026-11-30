@@ -9,7 +9,7 @@
 
 ```
 web/        分析网页：打开视频、识别、标注、导出元数据（无需构建）
-pipeline/   Python 工具：目标跟踪、长视频 / 4K 骨骼识别、GoPro 遥测、叠加层、合成、调色、音乐卡点剪辑
+pipeline/   Python 工具：目标跟踪、长视频 / 4K 骨骼识别、GoPro 遥测、叠加层、合成、调色、音乐卡点剪辑、录屏片头、配乐
 tools/      姿态规则报告（从你的标注中学习）、留出法评估求解器、仓库清洁检查
 ```
 
@@ -164,6 +164,24 @@ uv run pipeline/composite.py ~/Videos/run.MP4 --lang zh --bgm music.mp3 --bgm-vo
   `--base run_graded.mp4`。
 - 音乐卡点精彩剪辑（虚拟跟拍镜头 + 慢动作）：`uv run pipeline/beats.py music.mp3`，然后
   `uv run pipeline/edit.py run.MP4 --music music.mp3 [--length 230] plan|render`。
+- 录屏片头：录下分析网页播放这段视频的屏幕，让录屏无缝切进成片。`measure` 自动找出视频在录屏里的位置和缩放、
+  以及两者的时间差；`render` 把录屏平滑移到与成片完全重合的位置，再交叉淡入成片：
+
+  ```bash
+  uv run pipeline/intro.py run_final.mp4 --rec screen.mov measure
+  ```
+
+  ```bash
+  uv run pipeline/intro.py run_final.mp4 --rec screen.mov render --from 36 --to 42
+  ```
+
+  第二条只输出切换前后的测试片段；去掉 `--from` / `--to` 输出完整版（`run_final_intro.mp4`）。`--cut` 指定切换时刻
+  （默认在录屏结束处）。
+- 给任意成片配乐（比如带片头的版本），音乐结束后机位原声回到 100 %：
+
+  ```bash
+  uv run pipeline/mix.py run_final_intro.mp4 --bgm music.mp3 --bgm-vol 0.2 --cam-vol 0.8 --from 14 --fade 3
+  ```
 
 ## 元数据格式（`<视频名>.json`）
 
