@@ -9,6 +9,7 @@ while IFS= read -r f; do
   [ -z "$f" ] && continue
   case "$f" in
     docs/img/*) ;;
+    video/*|record/*) echo "private folder tracked: $f"; bad=1 ;;
     package.json) ;;
     *.mp4|*.MP4|*.mov|*.MOV|*.m4v|*.mkv|*.webm|*.avi|*.mp3|*.wav|*.m4a|*.aac|*.flac|*.lrv|*.LRV) echo "media file tracked: $f"; bad=1 ;;
     *.json|*.csv|*.jpg|*.jpeg|*.png|*.heic|*.pt|*.task|*.onnx|*.tflite) echo "data/model file tracked: $f"; bad=1 ;;

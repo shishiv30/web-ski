@@ -9,8 +9,11 @@
 
 ```
 web/        分析网页：打开视频、识别、标注、导出元数据（无需构建）
+server/     网页的本地服务器（npm start）：video/ 文件夹、人物档案、训练任务
 pipeline/   Python 工具：目标跟踪、长视频 / 4K 骨骼识别、GoPro 遥测、叠加层、合成、调色、音乐卡点剪辑、录屏片头、配乐
 tools/      姿态规则报告（从你的标注中学习）、留出法评估求解器、仓库清洁检查
+video/      你的视频和对应的 <名称>.json 元数据        （不提交到 git）
+record/     人物档案及每个人的训练数据 / 模型          （不提交到 git）
 ```
 
 ## 环境要求
@@ -19,7 +22,7 @@ tools/      姿态规则报告（从你的标注中学习）、留出法评估�
 |---|---|
 | 分析网页 | Chrome 或 Edge（File System Access API：视频旁的 json 自动读取 / 保存；其他浏览器可手动导入导出） |
 | pipeline | [ffmpeg](https://ffmpeg.org) ≥ 6（含 ffprobe）、[uv](https://docs.astral.sh/uv/)（每个脚本自带依赖声明） |
-| tools | Node.js ≥ 20 |
+| tools、本地服务器（`npm start`） | Node.js ≥ 20 |
 
 macOS 上用 VideoToolbox 硬件解码 / HEVC 编码，其他系统自动改用软件编码（libx265）。
 
@@ -33,8 +36,10 @@ git clone https://github.com/shishiv30/web-ski.git && cd web-ski
 npm start
 ```
 
-这条命令就是 `python3 -m http.server -d web 8080`，然后打开 <http://localhost:8080>。网页必须通过 http 打开
-（用到 ES 模块和本地文件）；`localhost` 属于安全上下文，所以可以授权文件夹访问。
+这条命令启动 `server/server.mjs`（Node，无依赖），然后打开 <http://localhost:8080>。它只监听 127.0.0.1。
+视频放在 `video/` 文件夹（例如 `video/run.MP4` 和 `video/run.json`）。*Open video* 会列出这个文件夹，里面的
+*Upload video…* 可以把本地文件复制进来。`npm run static` 仍然只提供网页（没有 `video/`、人物档案和训练，
+网页改为通过浏览器读写视频旁的文件，见第 2 步）。
 
 ## 工作流程
 
@@ -65,11 +70,29 @@ uv run pipeline/pose.py ~/Videos/run.MP4
 uv run pipeline/telemetry.py ~/Videos/run.MP4
 ```
 
-这一步给 `run.json` 添加 `tele` 字段，写入前会先保留一份 `run.json.bak`。
+这一步给 `run.json` 添加 `tele` 字段，写入前会先保留一份 `run.json.bak`。从 GoPro 视频剪出的片段会丢失遥测轨道，
+可以从原视频读取，并给出片段在原视频中的起点（秒）：
+
+```bash
+uv run pipeline/telemetry.py video/clip.mp4 --source video/full.MP4 --offset 60.027
+```
+
+**没有 GPS 时的速度**：速度来源的优先级：
+1. 相机 GPS（按实测）：只要视频有 GPS 数据就始终使用，雪道长度不会再缩放它；
+2. 你标注的**速度关键帧**（某一帧滑雪者的速度）：点遥测面板里的速度仪表盘、按 **S**，或双击时间轴的 Speed 轨道。
+   输入框预填当前估计值，留空则删除这一帧的关键帧。关键帧在 Speed 轨道上显示为白色菱形；
+3. 没有 GPS 时的后备：**雪道长度**（Trail settings，单位米），即滑雪者在 Run range 起止之间滑过的距离，平均速度 = 长度 / 时间。
+   速度关键帧仍会在局部修正它；
+4. 以上都没有时按 15 km/h 粗估，状态栏会提示。
 
 ### 2. 在视频旁自动读写
 
-点一次 **📁 Grant video folder** 授权视频所在文件夹。之后打开 `run.MP4` 时会自动读取同目录的 `run.json`，*Export metadata*
+用 `npm start` 时，从 `video/` 打开的视频会自动读取 `video/<名称>.json`，*Export metadata* 也写回那里
+（上一版保留为 `<名称>.json.bak`），无需额外设置。
+json 的文件名始终与视频一致：切换视频时页面会先清空，再自动读取新视频的 json。*Import metadata* 列出 `video/` 里的 json，
+只能导入到它所属的视频（属于其他视频的 json 会连同那个视频一起打开）；服务器也拒绝把一个视频的数据存成另一个视频的 json。
+
+不经服务器打开本地文件时：点一次 **📁 Grant video folder** 授权视频所在文件夹。之后打开 `run.MP4` 时会自动读取同目录的 `run.json`，*Export metadata*
 会直接覆盖保存到那里。标注也会自动存在浏览器里，没来得及导出也不会丢。
 
 ### 3. 标注与调优
@@ -183,6 +206,63 @@ uv run pipeline/composite.py ~/Videos/run.MP4 --lang zh --bgm music.mp3 --bgm-vo
   uv run pipeline/mix.py run_final_intro.mp4 --bgm music.mp3 --bgm-vol 0.2 --cam-vol 0.8 --from 14 --fade 3
   ```
 
+### 6. 人物档案与专属骨骼模型
+
+顶部的 **＋ Skier**（需 `npm start`）创建人物档案：姓名、性别、年龄、身高、体重、双板/单板、板长、水平、备注，
+保存为 `record/<姓名>/profile.json`。页面用选中人物档案里的身高把人体大小换算成距离（不再有单独的身高输入框）；未选人物时用 json 里保存的身高，没有则用 1.75 米。
+
+选中人物后出现 **🏋 Train**，用你修正过的骨骼关键帧作为标签，为这个人训练骨骼识别模型：
+
+1. 选择 `video/` 里的视频和对应 json，再选关键帧（全部 / 只要完整骨骼 / 每 n 帧取一帧；点帧号可跳转）。
+   勾选 *Save page annotations first* 会先把页面上的标注写进 json，再开始训练。
+2. 每个关键帧裁成只包含人物的正方形图（骨骼外框 × 1.25，缩放到设定尺寸），存到 `record/<姓名>/training/crops/`，
+   并在 `training/metadata.json` 中记录原图框和归一化关键点。
+3. 以 Ultralytics YOLO11-pose（33 个 MediaPipe 关键点）微调，有 Apple GPU（MPS）时自动使用。每 5 个 3 秒片段留出 1 个
+   作为验证集，相邻帧不会同时出现在训练和验证里。
+4. 在验证关键帧上分别评估新模型和 MediaPipe（误差 / 躯干长度、脚部、PCK），结果显示在对话框并写入
+   `training/report.json`；模型为 `training/model.pt`。
+
+之后用它做姿态识别（模型没把握的帧仍由 MediaPipe 兜底）：
+
+```bash
+uv run pipeline/pose.py video/run.MP4 --person 姓名
+```
+
+对话框里的 *Run pose with this skier's model* 做的是同一件事，并提示导入结果。命令行训练：
+
+```bash
+uv run pipeline/train_person.py --person 姓名 --video video/run.MP4 --json video/run.json --epochs 80
+```
+
+先看报告再决定是否使用：关键帧或训练轮数太少时，模型会比 MediaPipe 差。
+
+#### 选中已训练人物时的 Analyze all：MediaPipe + 人物模型融合
+
+按钮始终只有一个 **⚡ Analyze all**。没选人物、或人物还没有训练好的模型时，它和以前一样只用 MediaPipe。选中已训练的人物后，
+每一帧还会在网页里跑这个人的模型（`training/model.onnx`，onnxruntime-web / WebGPU，裁图方式与训练截图一致），
+再把两份结果融合（`web/js/fuse.js`）：
+
+- **认成不同的人**（两者髋部中心相距超过一个躯干长）：选能延续前几帧运动的那个。
+- **左右**：两者都对齐到前几帧，MediaPipe 的左右翻转会被纠正。
+- **逐关节**：两者接近（< τ × 躯干长）时按置信度和 *MediaPipe ⟷ 人物模型* 权重取加权平均；相差大时选更接近运动预测的那个，
+  在 τ 到 2τ 之间从平均值平滑过渡到胜出者。
+- **默认值**：权重和 τ 在训练时用留出关键帧为每个人自动调好（`report.json` → `fusion`）。
+- **始终跟住同一个人**（每次 Analyze all 都生效，不论是否有训练模型）：衣服颜色（躯干颜色直方图，从最初几帧学到）必须相符，
+  髋部必须在画面内，两帧之间身体不能跳得太远，大小也不能突变。人物丢失一段时间后，重新找回需要更接近的颜色匹配。
+  这样追踪不会跳到路过的人、树林里的“幽灵骨骼”或摄影者自己的影子上。
+
+每帧的两份原始结果都会保存（json 里的 `frames[].cand`）。骨骼面板中的 **Fusion** 一行可以即时重新融合，不需要重新识别：
+拖动权重滑块、改 τ、勾选 *Show both detections*（MediaPipe 蓝色、人物模型粉色），或对当前帧 ± 影响范围强制使用
+*MediaPipe* / *Skier model*。你手动修正的骨骼关键帧始终优先。
+
+```bash
+node tools/eval_fusion.mjs record/姓名/training/eval_candidates.json
+node tools/eval_fusion.mjs video/run.json
+```
+
+第一条对照留出标注评估准确度；第二条在用已训练人物分析过的视频上，在相同裁图下比较 MediaPipe、人物模型和融合结果的稳定性：
+抖动、骨长一致性、左右翻转和跳变。不重新训练、只重新导出并评估：`uv run pipeline/train_person.py --person 姓名 --eval-only`。
+
 ## 元数据格式（`<视频名>.json`）
 
 | 字段 | 内容 |
@@ -200,7 +280,7 @@ uv run pipeline/composite.py ~/Videos/run.MP4 --lang zh --bgm music.mp3 --bgm-vo
 
 ## 隐私
 
-`.gitignore` 排除了所有视频、音频和图片格式，所有 `*.json` / `*.csv`（元数据、跟踪结果、prior、剪辑表）、模型权重和渲染目录。推送前运行：
+`.gitignore` 排除了所有视频、音频和图片格式，所有 `*.json` / `*.csv`（元数据、跟踪结果、prior、剪辑表）、模型权重和渲染目录，以及整个 `video/` 和 `record/` 文件夹（人物档案、训练截图和模型）。推送前运行：
 
 ```bash
 npm run check

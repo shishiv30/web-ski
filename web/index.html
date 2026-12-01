@@ -12,6 +12,12 @@
     <h1>⛷ <span>SKI</span>·TELEMETRY Ski Run Analyzer</h1>
     <span id="status" class="status">Loading pose model…</span>
     <span class="spacer"></span>
+    <span class="skier" id="skierBar" hidden>
+      <label class="c">⛷ Skier <select id="skierSel"><option value="">— none —</option></select></label>
+      <button id="btnSkierNew" title="Create a skier profile (saved in record/&lt;name&gt;/)">＋ Skier</button>
+      <button id="btnSkierEdit" disabled title="Edit the selected skier's profile">✎</button>
+      <button id="btnTrain" hidden title="Train a skeleton model for this skier from annotated keyframes">🏋 Train</button>
+    </span>
     <button class="primary" id="btnOpen">Open video</button>
     <input type="file" id="file" accept="video/*" hidden>
     <button id="btnDir" hidden title="Grant access to the video folder once: the same-name json loads automatically when the video opens, and exports save right next to the video">📁 Grant video folder</button>
@@ -35,7 +41,6 @@
     <label class="c">FPS <input type="number" id="fps" value="30" step="0.01" min="1" max="480"></label>
     <label class="c">Step <select id="step"><option value="1">Every frame</option><option value="2">Every 2</option><option value="3">Every 3</option><option value="5">Every 5</option></select></label>
     <label class="c">Min size <input type="number" id="minFrac" value="5" step="0.5" min="0" max="50">% of height</label>
-    <label class="c">Height <input type="number" id="height" value="1.75" step="0.05" min="1" max="2.3">m</label>
     <label class="c">Ambient wind <input type="number" id="ambient" value="2" step="0.5" min="-20" max="20">m/s</label>
     <span class="sep"></span>
     <button class="primary" id="btnRun" disabled>⚡ Analyze all</button>
@@ -83,13 +88,12 @@
       <h3><span>Trail settings · Annotations CALIBRATION</span><em id="calInfo"></em></h3>
       <div class="row">
         <label class="c">Trail <input type="text" id="cTrail"></label>
-        <label class="c">Length <input type="number" id="cMi" step="0.05" min="0.1"> mi</label>
+        <label class="c" title="How far the skier travels between Run range start and end. Used only when the video has no GPS speed (GPS and your speed keyframes come first): average speed = length / time">Slope length <input type="number" id="cLen" step="10" min="1" placeholder="unknown"> m</label>
         <label class="c">Vertical drop <input type="number" id="cDrop" step="10" placeholder="unknown"> m</label>
         <label class="c">Run range F <input type="number" id="cStart" min="0"> – F <input type="number" id="cEnd" min="0"></label>
         <button id="bStart">Start = current frame</button><button id="bEnd">End = current frame</button>
       </div>
       <div class="row">
-        <label class="c">Speed source <select id="cCal"><option value="gps">Camera GPS · as measured</option><option value="trail">Camera GPS · scaled to trail length</option></select></label>
         <label class="c">Max accel <input type="number" id="cAmax" step="0.05" min="0.1"> g</label>
         <label class="c">Avg slope without GPS <input type="number" id="cSlope" step="0.5"> °</label>
         <label class="c">Slope range <input type="number" id="cSmin" step="0.5"> – <input type="number" id="cSmax" step="0.5"> °</label>
@@ -116,6 +120,19 @@
         <label class="c" title="Side view: the side the skier faces is lower; used to settle left/right. Off by default (it did not help in tests)"><input type="checkbox" id="rSide"> Side: facing side lower</label>
         <label class="c" title="Also check the final smoothed / interpolated skeleton"><input type="checkbox" id="rPost"> Final check</label>
         <label class="c" title="Pose prior from tools/pose_rules.mjs --out prior.json (typical foot shape learned from your annotations)">Prior <input type="file" id="rPrior" accept=".json"></label>
+      </div>
+      <div class="row fuse" id="fuseRow" hidden>
+        <span class="c" title="Analyze all ran MediaPipe and this skier's own model on every frame and fused them. Where both agree they are averaged; where they disagree the one that continues the motion wins. Moving these only re-fuses: nothing is re-detected">Fusion:</span>
+        <label class="c">MediaPipe <input type="range" id="fBias" min="0" max="1" step="0.05"> <span id="fWho">skier model</span> <b class="kv" id="fBiasV"></b></label>
+        <label class="c" title="Two joints count as agreeing when they are closer than this share of the torso length; above it the result moves to the winner">agree within <input type="number" id="fAgree" min="0.02" max="1" step="0.01"> torso</label>
+        <button id="fDef" title="Back to this skier's tuned settings">↺ Tuned</button>
+        <label class="c"><input type="checkbox" id="fShow"> Show both detections</label>
+        <span class="kv" id="fInfo"></span>
+      </div>
+      <div class="row fuse" id="fuseRow2" hidden>
+        <span class="kv" id="fCur"></span>
+        <span class="c" title="Force one detector for the current frame ± influence (Influence ± s below); Auto removes the override">This frame ± influence:</span>
+        <button id="fAuto">Auto (fused)</button><button id="fMp">MediaPipe</button><button id="fPm">Skier model</button>
       </div>
       <div class="row">
         <button id="pEdit" disabled title="Enter / exit skeleton editing (E)">🦴 Edit skeleton</button>
@@ -177,10 +194,91 @@
     <div class="note">
       <b>How it works:</b> "Analyze all" locates the skier in every frame and detects 33 body landmarks, building the metadata. Once a target is locked, detection runs on a zoomed crop around it, so small, distant skiers are still found.
       Frames with no detection, or where the skier is below the size threshold, are <b>linearly interpolated</b> from reliable neighbours (marked "Interp" in the table).
-      Speed, slope and lean are computed and smoothed offline from the metadata and read back during playback. Wind cannot be measured from video, so the felt wind is <b>skier speed + ambient wind</b>. Skier speed = camera speed (GoPro GPS) + how fast the camera→skier distance changes. Distance comes from the skier's apparent size (bigger = closer) with the lens model; its scale is calibrated from the camera height (feet sit atan(height / distance) below the direction of travel). Skier shrinking = pulling away = faster than the camera. Speed keyframes (Trail settings → Speed keyframe) set the skier's speed at a frame: before the first GPS fix they set the camera speed (default 15 km/h at the run start); where GPS exists they shift the speed by an offset that fades over ±5 s. In the timeline the dashed grey line is the camera's speed; Gap m in the table is the distance. Treat the data as an estimate.
+      Speed, slope and lean are computed and smoothed offline from the metadata and read back during playback. Wind cannot be measured from video, so the felt wind is <b>skier speed + ambient wind</b>. Skier speed = camera speed (GoPro GPS) + how fast the camera→skier distance changes. Distance comes from the skier's apparent size (bigger = closer) with the lens model; its scale is calibrated from the camera height (feet sit atan(height / distance) below the direction of travel). Skier shrinking = pulling away = faster than the camera. Speed comes from camera GPS first, then your speed keyframes, then (no GPS) the slope length: length / time over the run range. Speed keyframes set the skier's speed at a frame: click the speed gauge, press S, double-click the Speed track, or use Trail settings → Speed keyframe. Before the first GPS fix (no slope length) they set the camera speed (default 15 km/h at the run start); where GPS exists, or with a slope length, they shift the speed by an offset that fades over ±5 s. In the timeline the dashed grey line is the camera's speed; Gap m in the table is the distance. Treat the data as an estimate.
     </div>
   </div>
 </main>
+
+
+<dialog id="dlgVideos" class="dlg">
+  <form method="dialog">
+    <h3>Videos in <code>video/</code></h3>
+    <div class="vlist" id="vList"></div>
+    <div class="row">
+      <button type="button" id="vUpload" title="Copy a local video into video/">⤒ Upload video…</button>
+      <input type="file" id="vUploadFile" accept="video/*" hidden>
+      <button type="button" id="vLocal" title="Open a local file without copying it (exports then use a save dialog)">Open local file…</button>
+      <span class="prog" id="vProg" hidden><span class="bar"><i id="vBar"></i></span><span id="vProgT"></span></span>
+      <span class="spacer"></span><button value="cancel">Close</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="dlgMeta" class="dlg">
+  <form method="dialog">
+    <h3>Metadata in <code>video/</code></h3>
+    <p class="note" id="mHint"></p>
+    <div class="vlist" id="mList"></div>
+    <div class="row">
+      <button type="button" id="mLocal" title="Import a json from anywhere on this computer">Import local file…</button>
+      <span class="spacer"></span><button value="cancel">Close</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="dlgSkier" class="dlg">
+  <form method="dialog" id="skierForm">
+    <h3 id="skierTitle">New skier</h3>
+    <div class="grid2">
+      <label>Name <input name="name" required maxlength="64" title="Letters, digits, space, - and _ (used as the folder name in record/)"></label>
+      <label>Gender <select name="gender"><option value="">—</option><option value="male">Male</option><option value="female">Female</option><option value="other">Other</option></select></label>
+      <label>Age <input name="age" type="number" min="1" max="120" step="1"></label>
+      <label>Height (cm) <input name="heightCm" type="number" min="50" max="250" step="0.5" required></label>
+      <label>Weight (kg) <input name="weightKg" type="number" min="10" max="250" step="0.5"></label>
+      <label>Discipline <select name="discipline"><option value="ski">Ski</option><option value="snowboard">Snowboard</option></select></label>
+      <label>Ski / board length (cm) <input name="boardLengthCm" type="number" min="50" max="230" step="1"></label>
+      <label>Level <select name="level"><option value="">—</option><option value="beginner">Beginner</option><option value="intermediate">Intermediate</option><option value="advanced">Advanced</option><option value="expert">Expert</option></select></label>
+      <label class="wide">Notes <textarea name="notes" rows="2" placeholder="Clothing colours, boots, bindings…"></textarea></label>
+    </div>
+    <p class="msg" id="skierMsg"></p>
+    <div class="row">
+      <button type="button" class="danger" id="skierDel" hidden title="Moves record/&lt;name&gt;/ to record/.trash/">Remove</button>
+      <span class="spacer"></span>
+      <button value="cancel" formnovalidate>Cancel</button><button class="primary" id="skierSave" value="save">Save</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="dlgTrain" class="dlg wide">
+  <form method="dialog">
+    <h3>🏋 Train skeleton model · <span id="trWho"></span></h3>
+    <div class="row">
+      <label class="c">Video <select id="trVideo"></select></label>
+      <label class="c">Metadata <select id="trJson"></select></label>
+      <label class="c" id="trSaveL" title="The training reads the json file on disk; save your current annotations into it first"><input type="checkbox" id="trSave" checked> Save page annotations first</label>
+    </div>
+    <div class="row">
+      <label class="c">Epochs <input type="number" id="trEpochs" value="80" min="1" max="1000"></label>
+      <label class="c">Image size <select id="trImg"><option>192</option><option selected>256</option><option>320</option><option>384</option></select> px</label>
+      <label class="c">Base model <select id="trModel"><option value="yolo11n-pose">YOLO11n-pose (fast)</option><option value="yolo11s-pose">YOLO11s-pose (more accurate)</option></select></label>
+    </div>
+    <div class="row">
+      <b>Keyframes</b><span class="kv" id="trCount"></span>
+      <button type="button" id="trAll">All</button><button type="button" id="trNone">None</button>
+      <button type="button" id="trFull" title="Only keyframes where you set (almost) every joint">Full skeletons</button>
+      <label class="c">every <input type="number" id="trEvery" value="1" min="1" max="50"> th</label>
+    </div>
+    <div class="kflist" id="trList"></div>
+    <pre class="log" id="trLog" hidden></pre>
+    <div class="report" id="trReport"></div>
+    <div class="row">
+      <button type="button" id="trPose" hidden title="Run pipeline/pose.py with this skier's model on the selected video">▶ Run pose with this skier's model</button>
+      <button type="button" class="danger" id="trStop" hidden>■ Stop</button>
+      <span class="spacer"></span>
+      <button value="cancel">Close</button><button type="button" class="primary" id="trStart">Start training</button>
+    </div>
+  </form>
+</dialog>
 
 <script type="module" src="js/app.js"></script>
 </body>

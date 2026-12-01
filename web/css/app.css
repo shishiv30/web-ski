@@ -43,6 +43,7 @@ main>*{min-width:0}
 .dash .dh em{font-style:normal;font-family:var(--mono);letter-spacing:0;color:#fff}
 .stage .dash canvas{position:static;inset:auto;display:block;width:100%;height:auto;pointer-events:none}
 #dSpeed{aspect-ratio:1.55}
+.stage .dash #dSpeed{pointer-events:auto;cursor:pointer}
 #dRadar{aspect-ratio:1.12}
 .dash .ds{display:flex;justify-content:space-between;gap:4px;margin:3px 0 2px;padding:4px 0;border-top:1px solid rgba(120,200,255,.14);border-bottom:1px solid rgba(120,200,255,.14);font-family:var(--mono);font-size:11px;font-weight:700}
 .dash .ds span{display:flex;flex-direction:column;color:var(--c);white-space:nowrap}
@@ -136,3 +137,43 @@ tr.cur td:first-child{box-shadow:inset 3px 0 0 var(--speed)}
 .annlist span.s{border-color:rgba(163,230,53,.5);color:#a3e635}.annlist span.b{border-color:rgba(232,121,249,.5);color:#e879f9}
 .annlist span i{font-style:normal;color:var(--muted);padding:0 5px;border-radius:99px}.annlist span i:hover{background:#3d1515;color:#fca5a5}
 .note b{color:var(--text)}
+
+/* ---- skier profiles / video picker / training ---- */
+.skier{display:inline-flex;gap:6px;align-items:center;padding-right:6px;border-right:1px solid var(--line);margin-right:2px}
+.dlg{background:var(--panel);color:var(--text);border:1px solid var(--line);border-radius:12px;padding:16px 18px;width:min(560px,calc(100vw - 32px));box-shadow:0 20px 60px rgba(0,0,0,.6)}
+.dlg.wide{width:min(900px,calc(100vw - 32px))}
+.dlg::backdrop{background:rgba(0,0,0,.55)}
+.dlg h3{margin:0 0 12px;font-size:14px}
+.dlg code{font-family:var(--mono);color:var(--speed)}
+.dlg .grid2{display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:10px 14px;margin-bottom:10px}
+.dlg .grid2 label{display:flex;flex-direction:column;gap:4px;color:var(--muted);font-size:12px}
+.dlg .grid2 .wide{grid-column:1/-1}
+.dlg input:not([type=checkbox]),.dlg textarea,.dlg select{background:var(--panel2);color:var(--text);border:1px solid var(--line);border-radius:6px;padding:5px 8px;font:inherit;width:auto}
+.dlg .grid2 input,.dlg .grid2 select,.dlg .grid2 textarea{width:100%}
+.dlg .msg{color:#fca5a5;font-size:12px;min-height:1em;margin:0 0 8px}
+.dlg .row{margin-top:10px}
+.vlist{display:flex;flex-direction:column;gap:6px;max-height:50vh;overflow:auto}
+.vlist button{display:flex;justify-content:space-between;gap:12px;text-align:left;width:100%}
+.vlist button em{font-style:normal;white-space:nowrap;flex:none;color:var(--muted);font-family:var(--mono);font-size:12px}
+.vlist .none{color:var(--muted);font-size:12px}
+.vlist button.cur{border-color:var(--speed)}
+.vlist button span{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+#dlgMeta{width:min(640px,94vw)}
+.vlist button b{font-weight:normal;white-space:nowrap;color:var(--speed);font-size:11px;margin-left:8px}
+.vlist button.bak span{color:var(--muted)}
+.dlg .note{color:var(--muted);font-size:12px;margin:-4px 0 10px}
+.kflist{display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:4px;max-height:34vh;overflow:auto;margin-top:8px;padding:6px;background:var(--panel2);border:1px solid var(--line);border-radius:8px;font-family:var(--mono);font-size:12px}
+.kflist label{display:flex;gap:6px;align-items:center;color:var(--text);cursor:pointer;padding:1px 4px;border-radius:4px}
+.kflist label:hover{background:#15263a}
+.kflist label i{font-style:normal;color:var(--muted)}
+.kflist label.part i{color:var(--warn)}
+.dlg .log{max-height:30vh;overflow:auto;background:#02060b;border:1px solid var(--line);border-radius:8px;padding:8px;font:11px/1.4 var(--mono);color:#b9d3ee;white-space:pre-wrap;margin:10px 0 0}
+.dlg .report{font-size:12px;margin-top:8px}
+.dlg .report table{border-collapse:collapse;font-family:var(--mono)}
+.dlg .report td,.dlg .report th{padding:2px 10px;border-bottom:1px solid var(--line);text-align:right}
+.dlg .report td:first-child,.dlg .report th:first-child{text-align:left}
+.dlg .report .better{color:var(--ok)}.dlg .report .worse{color:#fca5a5}
+.prog[hidden]{display:none}
+.row.fuse input[type=range]{width:160px;accent-color:#f472b6}
+.row.fuse #fAgree{width:58px}
+.row.fuse button.on{background:#3b1340;border-color:#f472b6}

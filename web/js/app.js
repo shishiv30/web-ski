@@ -1,5 +1,8 @@
 import { comOf, hampel, poseInputs, FOOT, KC, SJ, SWAP, TPL, bodyPxOf, boxAt, clamp, dist2, fillGaps, fillNull, gsmooth, hipOf, kern, lerpNull, mean, med, medf, poseTemplate, poseW, shErr, shapeOf, solvePoses, swapLR, win } from './solver.js';
 import { DEFAULT_RULES } from './rules.js';
+import { initPeople, SRV } from './people.js';
+import { PM } from './personal.js';
+import { fuseFrame, fuseAll, predict, FUSE_DEFAULTS } from './fuse.js';
 const $ = s => document.querySelector(s);
 const video = $('#video'), overlay = $('#overlay'), octx = overlay.getContext('2d'), stage = $('#stage');
 const TV = '0.10.14';
@@ -147,9 +150,12 @@ const jsonName = () => `${S.name}.json`;
 function showDirBtn(){ $('#btnDir').hidden = !(FSA && S.vHandle && !S.vDir); }
 // After opening a video: find its folder → auto-import the same-name json if present
 async function autoLoadJson(ask){
-  S.vDir = await findVideoDir(S.vHandle, ask); showDirBtn();
+  const id = S.loadId, dir = await findVideoDir(S.vHandle, ask);
+  if(id !== S.loadId) return;                                   // another video was opened meanwhile
+  S.vDir = dir; showDirBtn();
   if(!S.vDir){ if(S.vHandle) setStatus('warn', `${S.statusBase || ''} · click "📁 Grant video folder" to auto read/write ${jsonName()}`); return; }
   let fh = null; try{ fh = await S.vDir.getFileHandle(jsonName()); }catch{}
+  if(id !== S.loadId) return;
   if(!fh){ setStatus('ok', `${S.statusBase || ''} · no ${jsonName()} next to the video yet; exports will be saved there`); return; }
   await importMeta(await fh.getFile(), { auto:true });
 }
@@ -165,8 +171,28 @@ $('#btnDir').onclick = async () => {
   await autoLoadJson(false);
 };
 
-function openFile(f, handle){ if(!f) return; S.name = f.name.replace(/\.[^.]+$/, ''); S.vHandle = handle || null; S.vDir = null; showDirBtn(); video.src = URL.createObjectURL(f); video.load(); }
+/* Switching videos: nothing of the previous video may survive (its frames would be exported under the new video's name).
+   The json is always <video name>.json; it is (re)loaded automatically once the new video's metadata is in. */
+function resetForVideo(file){
+  if(S.analyzing) S.abort = true;
+  S.file = file; S.name = file.replace(/\.[^.]+$/, ''); S.loadId = (S.loadId || 0) + 1;
+  S.vw = S.vh = 0; S.N = 0; S.frames = []; S.ann = { slope:[], boxes:[] }; S.lock = null; S.ego = null; S.tele = null; S.cur = 0;
+  S.vHandle = null; S.vDir = null; S.srvVideo = null; S.srvMeta = null;
+  Object.assign(CFG, { trail:'', runLenM:null, dropM:null, startF:0, endF:null });   // per-video: restored from its json / auto-save
+}
+function openFile(f, handle){ if(!f) return; resetForVideo(f.name); S.vHandle = handle || null; showDirBtn(); video.src = URL.createObjectURL(f); video.load(); }
+// a video in the project's video/ folder, streamed by the local server (npm start); its json is read from / saved to video/ too
+// meta: a json in video/ to import instead of <stem>.json (Import metadata picked a file for a video that is not open)
+function openServerVideo(name, meta){ resetForVideo(name); S.srvVideo = name; S.srvMeta = meta || null; showDirBtn(); video.src = `/video/${encodeURIComponent(name)}`; video.load(); }
+async function autoLoadServerJson(){
+  const name = S.srvMeta || jsonName(), picked = !!S.srvMeta, id = S.loadId; S.srvMeta = null;
+  let r; try{ r = await fetch(`/video/${encodeURIComponent(name)}`, { cache:'no-store' }); }catch{ r = null; }
+  if(id !== S.loadId) return;                                   // another video was opened meanwhile
+  if(!r?.ok){ setStatus(picked ? 'warn' : 'ok', picked ? `Could not read video/${name}` : `${S.statusBase || ''} · no video/${name} yet; exports will be saved there`); return; }
+  await importMeta(new File([await r.blob()], name, { type:'application/json' }), { auto:!picked });
+}
 $('#btnOpen').onclick = async () => {
+  if(SRV.on){ SRV.pickVideo(); return; }
   if(!FSA){ $('#file').click(); return; }
   let h; try{ [h] = await showOpenFilePicker({ id:'ski-video', types:[{ description:'Video', accept:{ 'video/*':['.mp4','.mov','.m4v','.webm'] } }] }); }catch{ return; }
   openFile(await h.getFile(), h);
@@ -192,11 +218,14 @@ video.addEventListener('loadedmetadata', async () => {
   setStatus('', 'Detecting frame rate…');
   const fps = await detectFps();
   S.fps = fps; $('#fps').value = +fps.toFixed(3);
-  initFrames(); postProcess(); resize();
+  initFrames();
+  if(!annFits(S.ann, S.N)){ S.ann = { slope:[], boxes:[] }; try{ localStorage.removeItem(annKey()); }catch{} }   // auto-save from another (longer) video
+  postProcess(); resize(); refreshFuseUI();
   S.statusBase = `${S.vw}×${S.vh} · ${fps.toFixed(2)} fps · ${S.N} frames` + (S.lm ? '' : ' · pose model not ready');
   setStatus(S.lm ? 'ok' : 'warn', S.statusBase);
   await seekFrame(0); renderAt(0); refreshButtons();
-  if(FSA) await autoLoadJson(true);
+  if(S.srvVideo) await autoLoadServerJson(); else if(FSA) await autoLoadJson(true);
+  SRV.onVideo?.();
 });
 video.addEventListener('error', () => setStatus('warn', 'Cannot decode video: convert to H.264 MP4 or open it in Safari'));
 
@@ -258,7 +287,7 @@ $('#btnPrev').onclick = () => stepTo(S.cur - 1);
 $('#btnNext').onclick = () => stepTo(S.cur + 1);
 $('#rate').onchange = e => video.playbackRate = +e.target.value;
 document.addEventListener('keydown', e => {
-  const tg = e.target; if((tg.tagName === 'INPUT' && tg.type !== 'range') || tg.tagName === 'SELECT' || tg.tagName === 'TEXTAREA' || !S.N || S.analyzing) return;
+  const tg = e.target; if(document.querySelector('dialog[open]')) return; if((tg.tagName === 'INPUT' && tg.type !== 'range') || tg.tagName === 'SELECT' || tg.tagName === 'TEXTAREA' || !S.N || S.analyzing) return;
   if(S.edit?.on && editKey(e)) return;
   if(e.code === 'Space'){ e.preventDefault(); btnPlay.click(); }
   if(e.code === 'ArrowRight'){ e.preventDefault(); stepTo(S.cur + (e.shiftKey ? 10 : 1)); }
@@ -271,11 +300,11 @@ document.addEventListener('keydown', e => {
 
 /* ============ Settings ============ */
 const onCfg = () => {
-  CFG.height = +$('#height').value || 1.75; CFG.ambient = +$('#ambient').value || 0;
+  CFG.height = SRV.height?.() || CFG.height || 1.75; CFG.ambient = +$('#ambient').value || 0;   // height: the selected skier's profile
   CFG.minFrac = +$('#minFrac').value || 0; CFG.step = +$('#step').value || 1;
   postProcess(); renderAt(S.cur);
 };
-['#height','#ambient','#minFrac','#step'].forEach(s => $(s).addEventListener('change', onCfg));
+['#ambient','#minFrac','#step'].forEach(s => $(s).addEventListener('change', onCfg));
 $('#fps').addEventListener('change', () => {
   const v = +$('#fps').value; if(!(v > 0) || !video.duration) return;
   if(S.frames.some(f => f.src !== 'pend') && !confirm('Changing the frame rate clears the generated metadata. Continue?')){ $('#fps').value = S.fps; return; }
@@ -363,9 +392,9 @@ function detectAround(box){
   const s = Math.max(box.w, box.h) * 1.7, cx = box.x + box.w/2, cy = box.y + box.h/2;
   return detectRegion(cx - s/2, cy - s/2, Math.max(s, 96));
 }
-function scanFull(){
+function scanFull(okFn){
   let best = null;
-  const tryR = r => { if(r && (!best || r.score > best.score)) best = r; };
+  const tryR = r => { if(r && (!okFn || okFn(r.lm)) && (!best || r.score > best.score)) best = r; };
   // full frame
   const s0 = Math.max(S.vw, S.vh); tryR(detectRegion((S.vw - s0)/2, (S.vh - s0)/2, s0));
   // overlapping tiles
@@ -379,6 +408,78 @@ function lmBox(lm){
   if(!isFinite(x0)) return null;
   const w = x1-x0, h = y1-y0, p = Math.max(w,h)*0.12;
   return { x:x0-p, y:y0-p, w:w+2*p, h:h+2*p };
+}
+/* ---- identity: the tracked skier's clothing colours (torso), so the tracker does not switch to someone passing by,
+   and a detector that "sees" a skeleton in the trees after the skier left the frame is rejected.
+   28-bin colour histogram (4 achromatic black…white + 12 hues × 2 saturations) of the shoulder–hip box, compared with the
+   Bhattacharyya coefficient. The reference is learned from the first accepted frames at your locked target, then follows slowly.
+   Calibrated on ski2: same skier 0.74–0.99, another skier passing 0.19–0.37, ghost skeletons in trees ≈ 0.12–0.23. ---- */
+const ID_MIN = 0.55, ID_REACQ = 0.75;     // REACQ: after the skier was lost for a while (the camera operator's shadow scores 0.36–0.81)
+const idCv = document.createElement('canvas'); idCv.width = idCv.height = 24;
+const idCtx = idCv.getContext('2d', { willReadFrequently:true });
+function torsoHist(L){
+  const xs = [11, 12, 23, 24].map(j => L[j][0]), ys = [11, 12, 23, 24].map(j => L[j][1]);
+  let x0 = Math.min(...xs), x1 = Math.max(...xs), y0 = Math.min(...ys), y1 = Math.max(...ys);
+  const w = Math.max(x1 - x0, (y1 - y0)*0.5), cx = (x0 + x1)/2;
+  x0 = Math.max(0, cx - w*0.6); x1 = Math.min(S.vw, cx + w*0.6); y0 = Math.max(0, y0); y1 = Math.min(S.vh, y1);
+  if(x1 - x0 < 3 || y1 - y0 < 3) return null;
+  idCtx.drawImage(video, x0, y0, x1 - x0, y1 - y0, 0, 0, 24, 24);
+  const d = idCtx.getImageData(0, 0, 24, 24).data, h = new Float32Array(28);
+  for(let k = 0; k < d.length; k += 4){
+    const r = d[k]/255, g = d[k+1]/255, b = d[k+2]/255, mx = Math.max(r, g, b), mn = Math.min(r, g, b), sat = mx > 0 ? (mx - mn)/mx : 0;
+    if(sat < 0.25 || mx < 0.15){ h[Math.min(3, Math.floor(mx*4))]++; continue; }
+    const dd = mx - mn; let hu = mx === r ? ((((g - b)/dd) % 6) + 6) % 6 : mx === g ? (b - r)/dd + 2 : (r - g)/dd + 4; hu /= 6;
+    h[4 + Math.min(11, Math.floor(hu*12))*2 + (sat > 0.6 ? 1 : 0)]++;
+  }
+  for(let k = 0; k < 28; k++) h[k] /= 576;
+  return h;
+}
+const ID = {
+  ref:null, n:0,
+  reset(){ this.ref = null; this.n = 0; },
+  sim(L){ if(!this.ref) return 1; const h = torsoHist(L); if(!h) return 0; let s = 0; for(let k = 0; k < 28; k++) s += Math.sqrt(this.ref[k]*h[k]); return s; },   // torso off-screen → cannot be checked → not accepted
+  ok(L, strict){ return !this.ref || this.n < 3 || this.sim(L) >= (strict ? ID_REACQ : ID_MIN); },
+  learn(L){
+    const h = torsoHist(L); if(!h) return;
+    if(!this.ref){ this.ref = h; this.n = 1; return; }
+    const a = this.n < 6 ? 1/(this.n + 1) : this.sim(L) > 0.8 ? 0.03 : 0;      // first frames: average; then follow slowly (light, shadow)
+    if(a) for(let k = 0; k < 28; k++) this.ref[k] += (h[k] - this.ref[k])*a;
+    this.n++;
+  },
+};
+
+/* ---- the selected skier's own model next to MediaPipe (web/js/personal.js + web/js/fuse.js) ----
+   No trained skier selected → PM.ready is false and everything below is MediaPipe only, exactly as before. */
+const roundL = L => L.map(a => [+(+a[0]).toFixed(1), +(+a[1]).toFixed(1), +(+a[2]).toFixed(2)]);
+// tuned per skier (report.json → fusion: global bias + bias per body part); your slider shifts all parts together
+const fuseParams = () => ({ ...FUSE_DEFAULTS, ...(PM.fusion ? { ...PM.fusion, base:PM.fusion.bias } : {}), ...(CFG.fuse || {}) });
+// r: MediaPipe result or null; box: where the skier should be (guide / tracker), else MediaPipe's own find; ref: predicted pose
+async function withPersonal(r, box, ref, idOk){
+  if(!PM.ready) return r;
+  const b = box || (r && lmBox(r.lm));
+  let p = b ? await PM.detect(video, b, S.vw, S.vh) : null;
+  if(p && idOk && !idOk(p.lm)) p = null;                      // not this skier (someone else / nothing)
+  if(!r && !p) return null;
+  const mp = r?.lm || null, pm = p?.lm || null, fz = fuseFrame(mp, pm, ref, fuseParams());
+  if(!fz) return null;
+  return { lm:fz.L, score:CORE.reduce((a, j) => a + fz.L[j][2], 0) / CORE.length, cand:{ mp:mp && roundL(mp), pm:pm && roundL(pm) } };
+}
+// re-fuse every frame that carries both candidates (after a parameter / override change, or at the end of an analysis) — no re-detection
+function refuse(){
+  if(!S.frames.some(f => f.cand)) return false;
+  const R = fuseAll(S.frames, fuseParams(), S.ann?.fuse || []);
+  for(const f of S.frames){
+    if(!f.cand) continue;
+    const r = R[f.i];
+    if(!r){ f.lm = undefined; f.bp = undefined; f.src = 'none'; f.fu = undefined; continue; }
+    f.lm = roundL(r.L); f.bp = +bodyPxOf(f.lm).toFixed(1); f.src = f.bp < CFG.minFrac/100 * S.vh ? 'small' : 'det';
+    f.fu = r.used; f.ag = r.agree != null ? +r.agree.toFixed(3) : undefined;
+  }
+  return true;
+}
+async function readyPersonal(){
+  if(PM.loading){ setStatus('', `Loading ${PM.name}'s model…`); await PM.loading; }
+  return PM.ready;
 }
 const ankOf = L => [(L[27][0]+L[28][0])/2, (L[27][1]+L[28][1])/2];
 
@@ -421,6 +522,7 @@ function detRecord(i, r, box){
   const L = r.lm.map(a => [+a[0].toFixed(1), +a[1].toFixed(1), +a[2].toFixed(2)]), bp = bodyPxOf(L);
   const rec = { i, t:i/S.fps, src: bp < CFG.minFrac/100 * S.vh ? 'small' : 'det', lm:L, bp:+bp.toFixed(1) };
   const nb = lmBox(L) || box; if(nb) rec.box = [nb.x, nb.y, nb.w, nb.h].map(v => Math.round(v));
+  if(r.cand) rec.cand = r.cand;
   return rec;
 }
 
@@ -437,7 +539,9 @@ async function redetectInBoxes(){
   for(const i of todo){
     if(S.abort) break;
     if(!await seekFrame(i)){ S.abort = true; S.seekFail = i; break; }
-    const g = guideAt(G, i), old = S.frames[i], r = detectGuided(g);
+    const g = guideAt(G, i), old = S.frames[i];
+    let r = detectGuided(g);
+    if(PM.ready){ r = await withPersonal(r, g.box, null); if(r && !(r.score > 0.4 && inGuide(r.lm, g))) r = null; }
     if(r){ S.frames[i] = detRecord(i, r, g.box); found++; }
     else if(old?.lm && inGuide(old.lm, g)) kept++;                                    // old raw detection agrees with the box: keep it
     else { S.frames[i] = { i, t:i/S.fps, src:'none', box:[g.box.x, g.box.y, g.box.w, g.box.h].map(v => Math.round(v)) }; cleared++; }   // old one was someone / something else
@@ -448,13 +552,14 @@ async function redetectInBoxes(){
     if(done % 24 === 0) postProcess();
     S.liveBox = g.box; renderAt(i, true);
   }
-  S.liveBox = null; S.analyzing = false; postProcess(); renderAt(S.cur); refreshButtons();
+  S.liveBox = null; S.analyzing = false; refuse(); postProcess(); renderAt(S.cur); refreshButtons(); refreshFuseUI();
   setStatus(S.seekFail != null ? 'warn' : 'ok', S.seekFail != null ? `⚠ Stopped: the video could not seek to F${S.seekFail} (open the file with "Open video"), nothing after it was analyzed` : `${S.abort ? 'Stopped' : 'Re-detect in boxes done'} · ${done}/${todo.length} frames · new detections ${found} · kept ${kept} · cleared wrong ones ${cleared} · ` +
     `now detected ${S.stats.det} · interpolated ${S.stats.interp} — your skeleton keyframes and boxes are unchanged; export the JSON to save`);
 }
 
 async function analyze(start, both){
   if(!S.lm){ alert('Pose model not loaded yet (needs internet)'); return; }
+  const fused = await readyPersonal();
   video.pause(); S.analyzing = true; S.abort = false; S.seekFail = null; refreshButtons();
   const step = CFG.step;
   const passes = [{ from:start, to:S.N-1, d:1 }];
@@ -462,9 +567,13 @@ async function analyze(start, both){
   const total = passes.reduce((a,p) => a + Math.floor(Math.abs(p.to - p.from)/step) + 1, 0);
   const G = buildGuides();
   let done = 0, t0 = performance.now();
+  ID.reset();
+  const inFrame = L => { const x = (L[23][0] + L[24][0])/2, y = (L[23][1] + L[24][1])/2; return x >= 0 && x <= S.vw && y >= 0 && y <= S.vh; };
   for(const p of passes){
     const lock0 = S.lock && S.lock.frame === start ? { ...S.lock } : null;
-    let track = lock0, vel = [0,0], fails = 0, lastSize = lock0 ? Math.max(lock0.w, lock0.h) : 0, lastCom = null;
+    let track = lock0, vel = [0,0], fails = 0, lastSize = lock0 ? Math.max(lock0.w, lock0.h) : 0, refSize = lastSize, lastCom = null, h1 = null, h2 = null;
+    // the tracked skier: hips on screen + clothing colours match (stricter once lost for a while: re-acquiring is where shadows / passers-by sneak in)
+    const idOk = L => inFrame(L) && ID.ok(L, fails >= 8);
     for(let i = p.from; p.d > 0 ? i <= p.to : i >= p.to; i += p.d){
       const f = S.frames[i];
       if(Math.abs(i - p.from) % step !== 0){ S.frames[i] = { i, t:i/S.fps, src:'none', skip:true }; continue; }
@@ -472,25 +581,37 @@ async function analyze(start, both){
       if(!await seekFrame(i)){ S.abort = true; S.seekFail = i; break; }
       // your boxes / skeleton keyframes: search inside them first; a detection there resets the tracker (no jump check against the old track)
       const gd = guideAt(G, i), rg = gd ? detectGuided(gd) : null;
-      let r = rg || (track ? detectAround(track) : scanFull());
-      if(!r && track && fails >= 8 && !gd) r = scanFull();     // lost too long → rescan full frame
+      let r = rg || (track ? detectAround(track) : scanFull(idOk));
+      if(r && !rg && !idOk(r.lm)) r = null;                     // someone else (clothing colours do not match)
+      if(!r && track && fails >= 8 && !gd) r = scanFull(idOk);  // lost too long → rescan full frame for this skier
+      // + the skier's model. Without a MediaPipe find it only runs where the skier just was (or in your box): a model trained on one
+      // person "finds" a skeleton in any crop, so on a long-lost track it would drift onto shadows / snow
+      if(fused) r = await withPersonal(r, rg ? gd.box : r ? null : (gd?.box || (fails <= 3 ? track : null)), fails <= 2 ? predict(h1, h2) : null, rg ? null : idOk);
       let ok = r && r.score > 0.4;
       if(ok && gd && !rg && !inGuide(r.lm, gd)) ok = false;   // outside your box → someone / something else
       if(!ok && gd){ const b = gd.box; track = { x:b.x, y:b.y, w:b.w, h:b.h }; lastCom = null; vel = [0,0]; }   // follow your box while undetected
       if(ok && lastCom && !rg){
-        const c = comOf(r.lm), lim = Math.max(lastSize, 40) * (1.2 + fails*0.4) + Math.hypot(...vel)*(fails+1);
-        if(dist2(c, [lastCom[0] + vel[0]*(fails+1), lastCom[1] + vel[1]*(fails+1)]) > lim) ok = false;   // jumped onto someone else
+        const c = comOf(r.lm), sz = Math.max(lastSize, 40);
+        const lim = Math.min(sz * (1.2 + fails*0.4) + Math.hypot(...vel)*(fails+1), sz * 4);
+        if(fails < 8 && dist2(c, [lastCom[0] + vel[0]*(fails+1), lastCom[1] + vel[1]*(fails+1)]) > lim) ok = false;   // jumped onto someone else
+      }
+      // body size changes slowly (compared with a lagging average, so it cannot creep up frame by frame onto the camera operator's
+      // shadow, which is many times larger than the skier)
+      if(ok && refSize && !rg){
+        const nb = lmBox(r.lm), k = nb ? Math.max(nb.w, nb.h) / refSize : 1, lim = fails < 8 ? 1.6 : 2.5;
+        if(k > lim || k < 1/lim) ok = false;
       }
       const rec = { i, t:i/S.fps, src:'none' };
       if(ok){
         const L = r.lm.map(a => [+a[0].toFixed(1), +a[1].toFixed(1), +a[2].toFixed(2)]);
         const bp = bodyPxOf(L), c = comOf(L);
-        rec.lm = L; rec.bp = +bp.toFixed(1);
+        rec.lm = L; rec.bp = +bp.toFixed(1); if(r.cand) rec.cand = r.cand;
+        h2 = h1; h1 = L; ID.learn(L);
         rec.src = bp < CFG.minFrac/100 * S.vh ? 'small' : 'det';
         const nb = lmBox(L);
         if(nb){
           track = track ? { x:track.x + (nb.x-track.x)*0.7, y:track.y + (nb.y-track.y)*0.7, w:track.w + (nb.w-track.w)*0.5, h:track.h + (nb.h-track.h)*0.5 } : nb;
-          lastSize = Math.max(nb.w, nb.h);
+          lastSize = Math.max(nb.w, nb.h); refSize = rg || !refSize ? lastSize : refSize*0.85 + lastSize*0.15;
         }
         if(lastCom) vel = [(c[0]-lastCom[0])/(fails+1)*0.6 + vel[0]*0.4, (c[1]-lastCom[1])/(fails+1)*0.6 + vel[1]*0.4];
         lastCom = c; fails = 0;
@@ -498,22 +619,41 @@ async function analyze(start, both){
         fails++;
         const g = Math.min(1.08, 3*lastSize/Math.max(track.w, track.h));
         const cx = track.x + track.w/2 + vel[0], cy = track.y + track.h/2 + vel[1];
-        track = { x:cx - track.w*g/2, y:cy - track.h*g/2, w:track.w*g, h:track.h*g };
+        const w = Math.min(track.w*g, S.vh), h = Math.min(track.h*g, S.vh);
+        track = { x:cx - w/2, y:cy - h/2, w, h };
       }
       if(track) rec.box = [track.x, track.y, track.w, track.h].map(v => Math.round(v));
       S.frames[i] = rec;
       done++;
       const el = (performance.now() - t0)/1000, eta = el/done*(total-done);
       $('#barI').style.width = (done/total*100).toFixed(1) + '%';
-      $('#progT').textContent = `${done}/${total} · ${(done/el).toFixed(1)} fps · ${eta.toFixed(0)}s left`;
+      $('#progT').textContent = `${fused ? `MediaPipe + ${PM.name} · ` : ''}${done}/${total} · ${(done/el).toFixed(1)} fps · ${eta.toFixed(0)}s left`;
       if(done % 12 === 0 || done === total){ postProcess(); }
       S.liveBox = track; renderAt(i, true);
     }
     if(S.abort) break;
   }
-  S.liveBox = null; S.analyzing = false; postProcess(); renderAt(S.cur); refreshButtons();
+  S.liveBox = null; S.analyzing = false; dropStrays(); if(fused) refuse(); postProcess(); renderAt(S.cur); refreshButtons(); refreshFuseUI();
   const st = S.stats;
-  setStatus(S.seekFail != null ? 'warn' : 'ok', S.seekFail != null ? `⚠ Stopped: the video could not seek to F${S.seekFail} (open the file with "Open video"), nothing after it was analyzed` : `${S.abort ? 'Stopped' : 'Analysis done'} · detected ${st.det} · interpolated ${st.interp} · no data ${st.none} frames`);
+  setStatus(S.seekFail != null ? 'warn' : 'ok', S.seekFail != null ? `⚠ Stopped: the video could not seek to F${S.seekFail} (open the file with "Open video"), nothing after it was analyzed` : `${S.abort ? 'Stopped' : 'Analysis done'}${fused ? ` (MediaPipe + ${PM.name}'s model, fused)` : ''} · detected ${st.det} · interpolated ${st.interp} · no data ${st.none} frames${speedHint()}`);
+}
+
+// a find of 1–2 frames, alone in ≥ 8 frames of nothing on both sides, is noise (a far-away stranger, a shape in the snow):
+// left in, interpolation would draw the skier sliding to it and back. Your boxes / skeleton keyframes are never dropped.
+function dropStrays(){
+  const F = S.frames, has = i => !!F[i]?.lm, G = buildGuides();
+  for(let i = 0; i < S.N; i++){
+    if(!has(i)) continue;
+    let j = i; while(j + 1 < S.N && has(j + 1)) j++;
+    if(j - i < 2){
+      let before = 0, after = 0;
+      for(let k = i - 1; k >= 0 && !has(k) && before < 8; k--) before++;
+      for(let k = j + 1; k < S.N && !has(k) && after < 8; k++) after++;
+      if((before >= 8 || i - before <= 0) && (after >= 8 || j + after >= S.N - 1) && !(before === i && after === S.N - 1 - j))
+        for(let k = i; k <= j; k++) if(!guideAt(G, k)) F[k] = { i:k, t:k/S.fps, src:'none' };
+    }
+    i = j;
+  }
 }
 
 /* ============ Interpolation + metrics ============ */
@@ -546,8 +686,8 @@ const keyInterp = (keys, N) => { const k = keys.slice().sort((a,b) => a[0]-b[0])
     let j = 1; while(k[j][0] < i) j++; const [a,va] = k[j-1], [b,vb] = k[j]; return va + (vb-va)*(i-a)/(b-a); }); };
 
 /* Trail / physics settings (editable in the "Trail settings · Annotations" panel, exported with the metadata) */
-Object.assign(CFG, { trail:'', trailMi:2.5, dropM:null, startF:0, endF:null,
-  aMax:0.4, slopeAvg:7, slopeMin:1, slopeMax:18, leanMax:40, hfov:118, camCal:'gps', lens:'wide', kidSpeed:'size', camH:1.7, slopeWin:40, annStep:1, poseRange:0.5 });
+Object.assign(CFG, { trail:'', runLenM:null, dropM:null, startF:0, endF:null,
+  aMax:0.4, slopeAvg:7, slopeMin:1, slopeMax:18, leanMax:40, hfov:118, lens:'wide', kidSpeed:'size', camH:1.7, slopeWin:40, annStep:1, poseRange:0.5 });
 S.ann = { slope:[], boxes:[] }; S.ego = null; S.tele = null;
 
 function postProcess(){
@@ -606,15 +746,18 @@ function postProcess(){
   for(let i=0;i<N;i++){
     const L = F[i].L;
     if(L){ const c = comOf(L); posX[i] = c[0]; posY[i] = c[1]; bpx[i] = bodyPxOf(L); continue; }
-    const b = annBox(i) || F[i].box;
+    const b = annBox(i) || (F[i].src !== 'none' ? F[i].box : null);    // on a lost frame the stored box is the tracker's search area, not the skier
     if(b){ posX[i] = b[0] + b[2]/2; posY[i] = b[1] + b[3]*0.48; bpx[i] = b[3]*0.92; }
   }
   const bodyS = gsmooth(hampel(bpx, ff(0.5), 3.5, 0), fps*0.4);
   const bodyF = fillNull(bodyS);
   const sx = gsmooth(posX, fps*0.05), sy = gsmooth(posY, fps*0.05);
 
-  // ---- 3) Speed: follow-camera forward speed, calibrated by "trail length / run time" ----
-  const vAvg = CFG.trailMi*1609.344 / ((a1 - a0)/fps);
+  // ---- 3) Speed: follow-camera forward speed ----
+  // Priority: camera GPS > your speed keyframes > slope length (fallback without GPS: the skier covers runLenM metres between
+  // Run range start and end, so the average is length / time) > a 15 km/h guess. When GPS has data it is always used as measured:
+  // slope length never rescales it.
+  const runLen = CFG.runLenM > 0 ? +CFG.runLenM : null, vAvg = runLen ? runLen / ((a1 - a0)/fps) : 15/3.6;
   let prox = null;
   const E = S.ego;
   if(E?.by?.length === N){
@@ -628,6 +771,7 @@ function postProcess(){
   }
   const Tl = S.tele?.gv?.length === N ? S.tele : null;
   let v, src = 'model', gpsFirst = -1;
+  const meanR = a => { let s = 0; for(let i=a0;i<=a1;i++) s += a[i]; return s/(a1-a0+1); };
   const norm = () => { let s = 0; for(let i=a0;i<=a1;i++) s += v[i]; const m = s/(a1-a0+1) || 1; v = v.map(x => x*vAvg/m); };
   if(Tl && Tl.gv.some(x => x != null)){
     // GPS speed (GoPro built-in, 10 Hz): spike removal + smoothing; the opening before GPS lock is filled (see below)
@@ -642,9 +786,9 @@ function postProcess(){
       for(let i=0;i<first;i++) gv[i] = vm + (v0 - vm)*Math.exp(-(first - i)/tau);
     }
     v = lerpNull(gv).map(x => x ?? vAvg);          // GPS dropout mid-run: linear bridge between both sides
-    if(CFG.camCal === 'trail') norm();            // optional: scale to "trail length / duration" (off by default: GPS distance is measured, the trail length is a guess)
   } else { v = prox ? prox.slice() : new Array(N).fill(1); norm(); src = prox ? 'flow' : 'model'; }
-  for(let it=0; it<3; it++){ v = v.map(x => Math.max(0, x)); v = rateLimit(v, CFG.aMax*g0/fps); if(src !== 'gps' || CFG.camCal === 'trail') norm(); }
+  for(let it=0; it<3; it++){ v = v.map(x => Math.max(0, x)); v = rateLimit(v, CFG.aMax*g0/fps); if(src !== 'gps') norm(); }
+  const lenMode = src !== 'gps' && !!runLen;     // no GPS, slope length known
   v = v.map(x => Math.max(0, x));
   // ---- 3b) The above is the follow camera's (filmer's) speed. Skier speed = camera speed + rate of change of camera→skier distance ----
   // Distance from apparent size: body chain nose→shoulder→hip→knee→ankle (≈ 0.9 × height; segment lengths barely change when crouching).
@@ -693,8 +837,11 @@ function postProcess(){
   //   where GPS exists — an offset (keyframe − computed skier speed), linear between keyframes ≤ 20 s apart, fading out over ±5 s otherwise
   const EST = 0.8, blend = ff(2), mps = 1/3.6;
   const dzAvg = i => { let a = 0, n = 0; for(let k = Math.max(0, i-ff(1)); k <= Math.min(N-1, i+ff(1)); k++){ a += dZ[k]; n++; } return n ? a/n : 0; };
-  const keys = (S.ann.speed || []).filter(k => k.i >= 0 && k.i < N && isFinite(k.kmh)).sort((a,b) => a.i-b.i);
-  const gpsEdge = gpsFirst < 0 ? N : gpsFirst;
+  let keys = (S.ann.speed || []).filter(k => k.i >= 0 && k.i < N && isFinite(k.kmh)).sort((a,b) => a.i-b.i);
+  // the automatic 15 km/h start keyframe is only a guess: with a slope length it would fight the measured average
+  if(lenMode && keys.length === 1 && keys[0].kmh === 15 && keys[0].i === Math.round(CFG.startF || 0)) keys = [];
+  // with a slope length your keyframes correct the speed locally (offsets, like on GPS) instead of replacing it
+  const gpsEdge = lenMode ? 0 : gpsFirst < 0 ? N : gpsFirst;
   const preK = keys.filter(k => k.i < gpsEdge);
   if(preK.length){
     const A = preK.map(k => [k.i, Math.max(0, k.kmh*mps - dzAvg(k.i))]);
@@ -705,6 +852,7 @@ function postProcess(){
   const kid = i => Math.max(0, vCam[i] + dZ[i]), est = i => kid(i)*EST;
   const main = CFG.kidSpeed === 'gps' ? (i => vCam[i]) : kid;
   if(preK.length) v = vCam.map((_,i) => main(i));
+  else if(lenMode){ v = vCam.map((_,i) => main(i)); const m = meanR(v) || 1; v = v.map(x => x*vAvg/m); }   // the skier averages length / time
   else if(gpsFirst < 0) v = vCam.map((_,i) => est(i));
   else v = vCam.map((_,i) => { if(i >= gpsFirst) return main(i); const w = clamp((gpsFirst - i)/blend, 0, 1); return est(i)*w + main(i)*(1-w); });
   const postK = keys.filter(k => k.i >= gpsEdge);
@@ -767,7 +915,7 @@ function postProcess(){
     slope = fillNull(gsmooth(hampel(raw, ff(1), 3, 1.5), fps*1.0)).map(x => clamp(x ?? CFG.slopeAvg, CFG.slopeMin, CFG.slopeMax));
   }
   else {
-    const base = CFG.dropM ? Math.asin(Math.min(0.9, CFG.dropM/(CFG.trailMi*1609.344)))*DEG : CFG.slopeAvg;
+    const base = CFG.dropM && runLen ? Math.asin(Math.min(0.9, CFG.dropM/runLen))*DEG : CFG.slopeAvg;
     const tr = gsmooth(aLong, fps*3).map(a => Math.asin(clamp((a ?? 0)/g0, -0.5, 0.5))*DEG*1.3);
     let m = 0; for(let i=a0;i<=a1;i++) m += tr[i]; m /= (a1-a0+1);
     slope = tr.map(x => clamp(base + x - m, CFG.slopeMin, CFG.slopeMax));
@@ -826,7 +974,7 @@ function postProcess(){
 
   // ---- Write out ----
   const altF = Tl ? fillNull(gsmooth(Tl.alt, fps*1)) : null;
-  let dist = 0, drop = 0; const st = { zScale, det:0, interp:0, none:0, peak:0, sum:0, n:0, camSum:0, maxLean:0, vAvg:vAvg*3.6, ego:!!prox, src };
+  let dist = 0, drop = 0; const st = { zScale, det:0, interp:0, none:0, peak:0, sum:0, n:0, camSum:0, maxLean:0, vAvg:lenMode ? vAvg*3.6 : null, ego:!!prox, src:lenMode ? 'length' : src, needLen:src !== 'gps' && !runLen };
   for(let i=0;i<N;i++){
     const f = F[i];
     if(f.q === 'det') st.det++; else if(f.q === 'interp' || f.q === 'hold') st.interp++; else st.none++;
@@ -1171,6 +1319,15 @@ function drawOverlay(f, live){
     c.beginPath(); c.moveTo(X(a.com[0]),X(a.com[1])); c.lineTo(X(b.com[0]),X(b.com[1])); c.stroke();
   }
   c.globalAlpha = 1;
+  if(f?.cand && $('#fShow')?.checked){        // the two detections behind the fused skeleton: MediaPipe blue, the skier's model pink
+    c.lineWidth = Math.max(1, lw*0.7); c.setLineDash([lw*2, lw*1.5]);
+    for(const [L, col] of [[f.cand.mp, '#38bdf8'], [f.cand.pm, '#f472b6']]){
+      if(!L) continue; c.strokeStyle = col; c.globalAlpha = 0.85; c.beginPath();
+      for(const [a, b] of BONES){ c.moveTo(X(L[a][0]), X(L[a][1])); c.lineTo(X(L[b][0]), X(L[b][1])); }
+      c.stroke();
+    }
+    c.setLineDash([]); c.globalAlpha = 1;
+  }
   if(S.edit?.on) return;      // in edit mode drawEditHandles draws the skeleton
   if(!f || !f.L){
     if(f && f.q !== 'pend'){ c.fillStyle = 'rgba(0,0,0,.6)'; c.fillRect(10,10,fs*9,fs*1.8); c.fillStyle = C.none; c.font = `600 ${fs}px sans-serif`; c.fillText(tr('No data this frame'), 18, 10+fs*1.25); }
@@ -1274,6 +1431,11 @@ function buildTimeline(){
       S.frames.forEach((f,i) => { const v = f.m?.camSpeed; if(v == null || !isFinite(v)){ on = false; return; } on ? c.lineTo(X(i), Y(v)) : c.moveTo(X(i), Y(v)); on = true; });
       c.stroke(); c.restore();
       c.fillStyle = '#94a3b8'; c.font = `${9*d}px -apple-system,sans-serif`; c.fillText('┄ ' + tr('Camera speed'), 4*d, y0 + th - 12*d);
+      // your speed keyframes: white diamonds at the speed you set (double-click the track to add one)
+      S.tlGeom.speedY = [y0, y0 + th];
+      for(const k of S.ann.speed || []){ if(!(k.i >= 0 && k.i < S.N)) continue; const x = X(k.i), y = clamp(Y(k.kmh), y0 + 4*d, y0 + th - 4*d), r = 4.5*d;
+        c.beginPath(); c.moveTo(x, y - r); c.lineTo(x + r, y); c.lineTo(x, y + r); c.lineTo(x - r, y); c.closePath();
+        c.fillStyle = '#fff'; c.fill(); c.strokeStyle = C.speed; c.lineWidth = 1.5*d; c.stroke(); }
     }
   });
 }
@@ -1292,6 +1454,13 @@ $('#timeline').addEventListener('click', e => {
   const r = e.target.getBoundingClientRect(), d = devicePixelRatio || 1;
   const x = (e.clientX - r.left)*d, { padL, iw } = S.tlGeom;
   stepTo(Math.round((x - padL)/iw * (S.N-1)));
+});
+// double-click the Speed track: set the skier's speed at that frame
+$('#timeline').addEventListener('dblclick', e => {
+  if(!S.tlGeom?.speedY || S.analyzing) return;
+  const r = e.target.getBoundingClientRect(), d = devicePixelRatio || 1, y = (e.clientY - r.top)*d, [y0, y1] = S.tlGeom.speedY;
+  if(y < y0 || y > y1) return;
+  const { padL, iw } = S.tlGeom; stepTo(clamp(Math.round(((e.clientX - r.left)*d - padL)/iw * (S.N-1)), 0, S.N-1)); setSpeedKey();
 });
 
 /* ---- Data table ---- */
@@ -1320,14 +1489,14 @@ function download(name, text, type){ const a = document.createElement('a'); a.hr
 function buildMeta(){
   return {
     format:'ski-telemetry', version:1, createdAt:new Date().toISOString(),
-    video:{ name:S.name, width:S.vw, height:S.vh, duration:video.duration, fps:S.fps, frames:S.N },
+    video:{ name:S.name, file:S.file, width:S.vw, height:S.vh, duration:video.duration, fps:S.fps, frames:S.N },
     settings:{ ...CFG, manualSlope:S.manualSlope, lock:S.lock }, boxFormat:'xywh',
     annotations:S.ann, ego:S.ego || undefined, tele:S.tele || undefined,
     landmarkNames:'MediaPipe Pose 33 landmarks, source-video pixel coords [x,y,visibility]',
     frames:S.frames.map(f => {
       const m = f.m ? Object.fromEntries(Object.entries(f.m).map(([k,v]) => [k, Array.isArray(v) ? v.map(x => x == null ? null : +x.toFixed(1)) : typeof v === 'number' ? +v.toFixed(3) : v ?? null])) : null;
       const pose = f.L ? f.L.map(p => [Math.round(p[0]), Math.round(p[1]), +(+p[2]).toFixed(2)]) : null;
-      return { i:f.i, t:+f.t.toFixed(4), src:f.src, q:f.q, box:f.box || null, lm:f.lm || null, pose, metrics:m };
+      return { i:f.i, t:+f.t.toFixed(4), src:f.src, q:f.q, box:f.box || null, lm:f.lm || null, pose, metrics:m, ...(f.cand ? { cand:f.cand } : {}) };
     }),
     stats:{ peak:S.stats.peak, avg:S.stats.avg, radarAvg:S.stats.radarAvg },
   };
@@ -1336,6 +1505,13 @@ $('#btnJson').onclick = () => saveText(jsonName(), JSON.stringify(buildMeta()), 
 // save next to the video: granted folder → overwrite directly; else a save dialog (defaulting to the video folder and name); else a normal download
 async function saveText(name, text, type, ext){
   try{
+    if(S.srvVideo){
+      const r = await fetch(`/api/videos/${encodeURIComponent(name)}`, { method:'PUT', headers:{ 'Content-Type':type }, body:text });
+      if(r.ok){ setStatus('ok', `✓ Saved to video/${name}`); return true; }
+      const err = (await r.json().catch(() => ({}))).error || `${r.status}`;
+      if(r.status === 409 || r.status === 400){ setStatus('warn', `Not saved: ${err}`); alert(`Not saved: ${err}`); return false; }   // the server refused (wrong video): no fallback download either
+      console.warn('server save failed', r.status, err);
+    }
     if(S.vDir && await dirPerm(S.vDir, true)){
       const fh = await S.vDir.getFileHandle(name, { create:true }), w = await fh.createWritable();
       await w.write(new Blob([text], { type })); await w.close();
@@ -1355,42 +1531,58 @@ $('#btnCsv').onclick = () => {
     fx(m.offX,1), fx(m.offY,1), fx(m.turn,0), m.turnType ?? '', fx(m.hard,0), m.hardType ?? '', fx(m.complex,0), m.cxType ?? '', fx(m.wind,2), fx(m.g,3), fx(m.dist,2), fx(m.drop,2), fx(m.bp,0), fx(m.com?.[0],1), fx(m.com?.[1],1)].map(x => x === '--' ? '' : x)); }
   saveText(`${S.name}.csv`, '﻿' + rows.map(r => r.join(',')).join('\n'), 'text/csv', '.csv');
 };
-$('#btnImport').onclick = () => $('#fileMeta').click();
-$('#fileMeta').onchange = e => importMeta(e.target.files[0]);
+$('#btnImport').onclick = () => SRV.on ? SRV.pickMeta() : $('#fileMeta').click();
+$('#fileMeta').onchange = e => { importMeta(e.target.files[0]); e.target.value = ''; };
 async function importMeta(file, opts = {}){
   if(!file) return;
   try{
     const meta = JSON.parse(await file.text());
     if(meta.format !== 'ski-telemetry') throw new Error('not metadata exported by this tool');
     if(!S.vw){ alert('Open the matching video first, then import the metadata'); return; }
+    // a json from another video must never land on this one (the next export would overwrite this video's json with it).
+    // Resolution alone cannot tell: videos from the same camera share it, so compare the length too.
+    const mN = meta.frames?.length || 0, mD = +meta.video?.duration || mN / (meta.video?.fps || S.fps), mv = meta.video || {};
+    // which video it was exported from (older files: name only, and some say just "video" → the length decides)
+    const other = mv.file ? mv.file !== S.file : mv.name && mv.name !== 'video' && mv.name !== S.name;
+    if(other || Math.abs(mN - S.N) > 2 || Math.abs(mD - video.duration) > 0.5){
+      const why = `${file.name} is for a different video (${mv.file || (mv.name !== 'video' && mv.name) || ''} ${mD.toFixed(1)} s, ${mN} frames); the open video is ${S.file}, ${video.duration.toFixed(1)} s, ${S.N} frames`;
+      if(opts.auto) setStatus('warn', `Not loaded: ${why}`); else alert(`Import refused: ${why}. Open its video first.`);
+      return;
+    }
     if(meta.video.width !== S.vw || meta.video.height !== S.vh) if(!confirm('The metadata resolution does not match the current video. Import anyway?')) return;
     S.fps = meta.video.fps; $('#fps').value = S.fps;
     Object.assign(CFG, meta.settings || {});
-    $('#height').value = CFG.height; $('#ambient').value = CFG.ambient; $('#minFrac').value = CFG.minFrac; $('#step').value = CFG.step;
+    CFG.height = SRV.height?.() || CFG.height;          // the selected skier's profile wins over the height saved in the json
+    $('#ambient').value = CFG.ambient; $('#minFrac').value = CFG.minFrac; $('#step').value = CFG.step;
     S.manualSlope = meta.settings?.manualSlope ?? null; S.lock = meta.settings?.lock ?? null;
     S.N = meta.frames.length;
     const xyxy = (meta.boxFormat ?? (meta.target ? 'xyxy' : 'xywh')) === 'xyxy';
     const bx = b => !b ? undefined : xyxy ? [b[0], b[1], b[2]-b[0], b[3]-b[1]] : b;
-    S.frames = meta.frames.map(f => ({ i:f.i, t:f.t, src:f.src, box:bx(f.box), lm:f.lm || undefined, bp:f.lm ? bodyPxOf(f.lm) : undefined }));
+    S.frames = meta.frames.map(f => ({ i:f.i, t:f.t, src:f.src, box:bx(f.box), lm:f.lm || undefined, bp:f.lm ? bodyPxOf(f.lm) : undefined, cand:f.cand || undefined }));
     S.ego = meta.ego || null; S.tele = meta.tele || null;
     // annotations: keep the browser auto-save if it is newer than the json (edited but not exported yet), so an older file does not overwrite it
     const local = loadAnnRec(), jt = Date.parse(meta.createdAt) || 0;
-    const cnt = a => a ? (a.pose?.length || 0) + (a.boxes?.length || 0) + (a.slope?.length || 0) : -1;
-    const keepLocal = opts.auto && local?.ann && (local.t ? local.t > jt + 1000 : cnt(local.ann) > cnt(meta.annotations));
+    // your annotations (the automatic 15 km/h start keyframe alone does not count)
+    const spN = a => { const k = a.speed || []; return k.length === 1 && k[0].kmh === 15 ? 0 : k.length; };
+    const cnt = a => a ? (a.pose?.length || 0) + (a.boxes?.length || 0) + (a.slope?.length || 0) + spN(a) + (a.fuse?.length || 0) : -1;
+    // an empty auto-save (fresh browser: opening the video saves an empty record) never beats the file
+    const keepLocal = opts.auto && local?.ann && cnt(local.ann) > 0 && annFits(local.ann, S.N) && (local.t ? local.t > jt + 1000 : cnt(local.ann) > cnt(meta.annotations));
     S.ann = (keepLocal ? local.ann : meta.annotations) || local?.ann || { slope:[], boxes:[] };
     if(keepLocal && local.cfg) Object.assign(CFG, local.cfg);
     legacyEn();
+    if(!meta.settings?.fuse) delete CFG.fuse;
+    refuse();
     if(CFG.endF == null || CFG.endF >= S.N) CFG.endF = S.N - 1;
     fillCfgUI(); saveAnn();
-    postProcess(); refreshButtons(); renderAt(idxAt(video.currentTime));
+    postProcess(); refreshButtons(); renderAt(idxAt(video.currentTime)); refreshFuseUI();
     setStatus('ok', `${opts.auto ? `Auto-loaded ${file.name} from next to the video` : 'Metadata imported'}: ${S.N} frames · detected ${S.stats.det} · interpolated ${S.stats.interp}` +
-      (keepLocal ? ' · using the newer annotations from this browser (remember to export again)' : '') + (S.ego ? ' · includes camera motion (speed calibrated)' : ' · no camera-motion data'));
+      (keepLocal ? ' · using the newer annotations from this browser (remember to export again)' : '') + (S.ego ? ' · includes camera motion (speed calibrated)' : ' · no camera-motion data') + speedHint());
   }catch(err){ if(opts.auto) setStatus('warn', `Auto-loading ${file.name} failed: ${err.message}`); else alert('Import failed: ' + err.message); }
 }
 
 /* ============ Trail settings · annotations ============ */
-const CAL = [['#cTrail','trail',String],['#cMi','trailMi',Number],['#cDrop','dropM',x => x === '' ? null : +x],['#cStart','startF',Number],['#cEnd','endF',Number],
-  ['#cCal','camCal',String],['#cLens','lens',String],['#cKid','kidSpeed',String],['#cCamH','camH',Number],['#cAmax','aMax',Number],['#cSlope','slopeAvg',Number],['#cSmin','slopeMin',Number],['#cSmax','slopeMax',Number],
+const CAL = [['#cTrail','trail',String],['#cLen','runLenM',x => x === '' || !(+x > 0) ? null : +x],['#cDrop','dropM',x => x === '' ? null : +x],['#cStart','startF',Number],['#cEnd','endF',Number],
+  ['#cLens','lens',String],['#cKid','kidSpeed',String],['#cCamH','camH',Number],['#cAmax','aMax',Number],['#cSlope','slopeAvg',Number],['#cSmin','slopeMin',Number],['#cSmax','slopeMax',Number],
   ['#cLean','leanMax',Number],['#cFov','hfov',Number],['#pRange','poseRange',Number]];
 // files saved by the earlier Chinese UI: translate stored labels (jump types, default trail name) to English
 const LEGACY = { '缺少可靠识别':'No reliable detection', '骨骼跳点':'Skeleton jump', '姿态突变':'Pose jump', '左右翻转':'L/R flip', '倾角急变':'Lean jump', '下蹲急变':'Crouch jump' };
@@ -1409,15 +1601,32 @@ $('#rPrior').addEventListener('change', async e => { const f = e.target.files[0]
   catch(err){ setStatus('warn', 'Pose prior: ' + err.message); } });
 function fillCfgUI(){ for(const [id,k] of CAL) $(id).value = CFG[k] ?? ''; for(const [id,k,d] of RULE_UI) $(id).checked = CFG[k] ?? d; }
 const annKey = () => `ski-ann:${S.name}`;
+// annotations that point past the end of the video came from another (longer) video
+const annFits = (a, N) => !a || ['slope', 'boxes', 'pose', 'speed'].every(k => !Array.isArray(a[k]) || a[k].every(e => !(e?.i >= N)));
 function loadAnnRec(){ try{ return JSON.parse(localStorage.getItem(annKey()) || 'null'); }catch{ return null; } }
 function loadAnn(){ const j = loadAnnRec(); if(j?.cfg) Object.assign(CFG, j.cfg); return j?.ann || null; }
-function saveAnn(){ try{ const cfg = Object.fromEntries([...CAL.map(([,k]) => k), ...RULE_UI.map(([,k]) => k), 'posePrior'].map(k => [k, CFG[k]])); localStorage.setItem(annKey(), JSON.stringify({ ann:S.ann, cfg, t:Date.now() })); }catch{} }
+function saveAnn(){ try{ const cfg = Object.fromEntries([...CAL.map(([,k]) => k), ...RULE_UI.map(([,k]) => k), 'posePrior', 'fuse'].map(k => [k, CFG[k]])); localStorage.setItem(annKey(), JSON.stringify({ ann:S.ann, cfg, t:Date.now() })); }catch{} }
 function annChanged(msg){ saveAnn(); if(S.N){ postProcess(); renderAt(S.cur); } if(msg) setStatus('ok', msg); }
 for(const [id,k,conv] of CAL) $(id).addEventListener('change', () => { const v = conv($(id).value); if(typeof v === 'number' && !isFinite(v)) return; CFG[k] = v; annChanged(); });
 $('#bStart').onclick = () => { CFG.startF = S.cur; fillCfgUI(); annChanged(`Run start set to frame ${S.cur}`); };
 $('#bEnd').onclick = () => { CFG.endF = S.cur; fillCfgUI(); annChanged(`Run end set to frame ${S.cur}`); };
 $('#bKSlope').onclick = () => { const v = +$('#kSlope').value; if(!$('#kSlope').value || !isFinite(v)) { $('#kSlope').focus(); return; }
   S.ann.slope = S.ann.slope.filter(k => k.i !== S.cur); S.ann.slope.push({ i:S.cur, deg:v }); annChanged(`Frame ${S.cur} slope set to ${v}°`); };
+/* Speed keyframe at the current frame: the skier's speed you know (e.g. from another GPS, a friend's watch, or by eye).
+   Click the speed gauge in the telemetry panel, double-click the Speed track in the timeline, or press S. Empty = remove it. */
+function setSpeedKey(){
+  if(!S.N) return;
+  const i = S.cur, cur = (S.ann.speed || []).find(k => k.i === i), est = S.frames[i]?.m?.speed;
+  const s = prompt(`Skier speed at F${i} (${(i/S.fps).toFixed(2)} s), km/h.\n${cur ? `Keyframe here: ${cur.kmh} km/h. ` : ''}` +
+    `Current estimate: ${est != null ? est.toFixed(1) : '--'} km/h. Leave empty to remove this frame's keyframe.`, cur ? cur.kmh : est != null ? Math.round(est) : '');
+  if(s == null) return;
+  S.ann.speed = (S.ann.speed || []).filter(k => k.i !== i);
+  if(s.trim() === ''){ annChanged(cur ? `Speed keyframe at F${i} removed` : undefined); return; }
+  const v = +s.replace(',', '.'); if(!isFinite(v) || v < 0 || v > 200){ alert('Enter a speed in km/h (0–200)'); return; }
+  S.ann.speed.push({ i, kmh:+v.toFixed(1) }); annChanged(`Frame ${i}: skier speed set to ${+v.toFixed(1)} km/h`);
+}
+$('#dSpeed').addEventListener('click', setSpeedKey);
+$('#dSpeed').title = 'Click: set the skier\'s speed at this frame (speed keyframe) · S';
 $('#bKSpeed').onclick = () => { const v = +$('#kSpeed').value; if(!$('#kSpeed').value || !isFinite(v) || v < 0) { $('#kSpeed').focus(); return; }
   S.ann.speed = (S.ann.speed || []).filter(k => k.i !== S.cur); S.ann.speed.push({ i:S.cur, kmh:v }); annChanged(`Frame ${S.cur} speed set to ${v} km/h`); };
 $('#bKBox').onclick = () => {
@@ -1427,6 +1636,20 @@ $('#bKBox').onclick = () => {
   startPick('box'); S.pickAnn = true; $('#bKBox').classList.add('on');
   $('#hint').textContent = `Continuous boxing: box the skier → auto-advance ${CFG.annStep} s · press → or Shift+→ to skip if out of frame · Esc to finish`;
 };
+// gentle reminder (status line) when the speed is only a guess: no GPS, no slope length, no keyframe of your own
+const speedHint = () => S.stats?.needLen && !(S.ann.speed || []).some(k => !(k.kmh === 15 && k.i === Math.round(CFG.startF || 0)))
+  ? ' · ⚠ no GPS: speed is a guess. Set the slope length (Trail settings) or speed keyframes (click the speed gauge / press S)' : '';
+// no GPS → ask for the slope length (fallback speed source: average = length / time over the run range)
+function askSlopeLength(){
+  const a0 = CFG.startF || 0, a1 = CFG.endF ?? S.N-1, sec = (a1 - a0)/S.fps;
+  const s = prompt(`This video has no GPS speed. How long is the slope the skier covers from F${a0} to F${a1} (${sec.toFixed(0)} s)?\n` +
+    `Metres, or add km / mi (e.g. 850, 1.2 km, 0.6 mi). Your speed keyframes still take priority.`, CFG.runLenM ?? '');
+  if(s == null) return;
+  const m = /^\s*([\d.]+)\s*(km|mi|m)?\s*$/i.exec(s); const x = m ? +m[1] * ({ km:1000, mi:1609.344 }[(m[2] || '').toLowerCase()] || 1) : NaN;
+  if(s.trim() === '') CFG.runLenM = null; else if(x > 0) CFG.runLenM = Math.round(x); else { alert('Enter a length, e.g. 850 or 1.2 km'); return; }
+  fillCfgUI(); annChanged();
+}
+$('#calKv').addEventListener('click', e => { if(e.target.closest('.setLen')){ e.preventDefault(); askSlopeLength(); } });
 $('#annList').addEventListener('click', e => {
   const el = e.target.closest('span'); if(!el) return; const i = +el.dataset.i, kind = el.dataset.k;
   if(e.target.tagName === 'I'){ S.ann[kind] = S.ann[kind].filter(x => x.i !== i); annChanged(); }
@@ -1442,9 +1665,10 @@ function refreshAnnUI(){
   $('#poseList').innerHTML = ps.join('') || '<span style="cursor:default;color:var(--muted)">No skeleton edits</span>';
   $('#poseInfo').textContent = (S.ann.pose || []).length ? `${S.ann.pose.length} edited frames` : '';
   const a0 = CFG.startF || 0, a1 = CFG.endF ?? N-1;
-  const srcName = { gps:'GPS', flow:'Optical flow', model:'Average-speed model' }[st.src] || '--';
-  $('#calKv').innerHTML = N ? `Speed source <b>${srcName}${st.src === 'gps' && CFG.camCal === 'trail' ? ' (scaled to trail length)' : ''}</b> · range ${((a1-a0)/fps).toFixed(0)} s · ` +
-    `camera avg <b>${fx(st.camAvg)}</b> km/h · skier avg <b>${fx(st.avg)}</b> · skier max <b>${fx(st.peak)}</b> km/h · distance scale from camera height ×<b>${fx(st.zScale, 2)}</b> · (trail-length estimate ${fx(st.vAvg)}) · ` +
+  const srcName = { gps:'GPS', length:'Slope length / time (no GPS)', flow:'Speed keyframes (no GPS)', model:'Speed keyframes (no GPS)' }[st.src] || '--';
+  $('#calKv').innerHTML = N ? `Speed source <b>${srcName}</b> · range ${((a1-a0)/fps).toFixed(0)} s · ` +
+    (st.needLen ? `<a href="#" class="setLen">⚠ no GPS: set the slope length for a better speed estimate</a> · ` : st.vAvg != null ? `length / time ${fx(st.vAvg)} km/h · ` : '') +
+    `camera avg <b>${fx(st.camAvg)}</b> km/h · skier avg <b>${fx(st.avg)}</b> · skier max <b>${fx(st.peak)}</b> km/h · distance scale from camera height ×<b>${fx(st.zScale, 2)}</b> · ` +
     `distance <b>${fx(S.frames[a1]?.m?.dist, 0)}</b> m · drop <b>${fx(S.frames[a1]?.m?.drop, 0)}</b> m` : '';
   $('#calInfo').textContent = S.tele ? 'GPS + IMU telemetry loaded' : S.ego ? 'Camera flow loaded' : '';
 }
@@ -1920,5 +2144,46 @@ $('#lang').onchange = e => { LANG = e.target.value; try{ localStorage.setItem('s
 applyLang();
 $('#btnFull').onclick = () => document.fullscreenElement ? document.exitFullscreen() : sw.requestFullscreen?.();
 document.addEventListener('fullscreenchange', () => { $('#btnFull').textContent = document.fullscreenElement ? '⛶ Exit fullscreen' : '⛶ Fullscreen'; setTimeout(resize, 50); });
-document.addEventListener('keydown', e => { if(e.target.closest?.('input,select,textarea')) return; if(e.key === 'd' || e.key === 'D') $('#btnDash').click(); if((e.key === 'e' || e.key === 'E') && !e.metaKey && !e.ctrlKey) $('#pEdit').click(); if((e.key === 'j' || e.key === 'J') && !e.metaKey && !e.ctrlKey) (e.shiftKey ? $('#jPrev') : $('#jTodo')).click(); if(e.key === 'f' || e.key === 'F') $('#btnFull').click(); });
+document.addEventListener('keydown', e => { if(e.target.closest?.('input,select,textarea') || document.querySelector('dialog[open]')) return; if(e.key === 'd' || e.key === 'D') $('#btnDash').click(); if((e.key === 'e' || e.key === 'E') && !e.metaKey && !e.ctrlKey) $('#pEdit').click(); if((e.key === 'j' || e.key === 'J') && !e.metaKey && !e.ctrlKey) (e.shiftKey ? $('#jPrev') : $('#jTodo')).click(); if(e.key === 'f' || e.key === 'F') $('#btnFull').click(); if((e.key === 's' || e.key === 'S') && !e.metaKey && !e.ctrlKey) setSpeedKey(); });
 window.SKI = { S, CFG, postProcess, renderAt, resize, fitPerson, buildMeta };   // for debugging
+
+/* ============ Skier profiles · video/ folder · personal training (people.js, needs npm start) ============ */
+initPeople({ S, CFG, video, setStatus, importMeta, openServerVideo, openFile, goFrame, onCfg, refreshFuseUI, saveMeta: () => saveText(jsonName(), JSON.stringify(buildMeta()), 'application/json', '.json') });
+
+/* ============ Fusion fine-tuning (only shown when frames carry both detections) ============ */
+function refreshFuseUI(){
+  const has = S.frames.some(f => f.cand), P = fuseParams();
+  $('#fuseRow').hidden = $('#fuseRow2').hidden = !has;
+  if(!has) return;
+  $('#fBias').value = P.bias; $('#fBiasV').textContent = `${Math.round((1 - P.bias)*100)} : ${Math.round(P.bias*100)}`;
+  $('#fAgree').value = P.agree;
+  $('#fWho').textContent = PM.name || 'skier model';
+  $('#fDef').disabled = !CFG.fuse;
+  const n = { both:0, mp:0, pm:0 }; for(const f of S.frames) if(f.cand && f.fu) n[f.fu]++;
+  $('#fInfo').textContent = `${n.both} frames fused · ${n.mp} MediaPipe only · ${n.pm} skier model only · ${(S.ann?.fuse || []).length} overrides` +
+    (CFG.fuse ? ' · your settings' : PM.fusion ? ' · tuned on this skier\'s held-out keyframes' : ' · default settings');
+  fuseFrameInfo();
+}
+function fuseFrameInfo(){
+  const f = S.frames[S.cur], o = (S.ann?.fuse || []).find(o => Math.abs(o.i - S.cur) <= (o.r || 0));
+  const lab = { both:'fused', mp:'MediaPipe', pm:'skier model' };
+  $('#fCur').textContent = !f?.cand ? `F${S.cur}: no candidates` : `F${S.cur}: ${o ? `forced ${o.use === 'mp' ? 'MediaPipe' : 'skier model'} (F${o.i}±${o.r})` : lab[f.fu] || '--'}` +
+    (f.ag != null ? ` · disagreement ${(f.ag*100).toFixed(0)} % torso` : '');
+  for(const [id, u] of [['#fAuto', null], ['#fMp', 'mp'], ['#fPm', 'pm']]) $(id).classList.toggle('on', (o?.use || null) === u);
+}
+function fuseChanged(){ refuse(); saveAnn(); postProcess(); renderAt(S.cur); refreshFuseUI(); }
+$('#fBias').addEventListener('input', () => { CFG.fuse = { ...(CFG.fuse || {}), bias:+$('#fBias').value }; fuseChanged(); });
+$('#fAgree').addEventListener('change', () => { const v = +$('#fAgree').value; if(v > 0){ CFG.fuse = { ...(CFG.fuse || {}), agree:v }; fuseChanged(); } });
+$('#fDef').onclick = () => { delete CFG.fuse; fuseChanged(); };
+$('#fShow').onchange = () => renderAt(S.cur);
+function setOverride(use){
+  if(!S.N) return;
+  const r = Math.max(0, Math.round(S.fps * (CFG.poseRange ?? 0.5)));
+  S.ann.fuse = (S.ann.fuse || []).filter(o => Math.abs(o.i - S.cur) > (o.r || 0));
+  if(use) S.ann.fuse.push({ i:S.cur, use, r });
+  fuseChanged();
+}
+$('#fAuto').onclick = () => setOverride(null);
+$('#fMp').onclick = () => setOverride('mp');
+$('#fPm').onclick = () => setOverride('pm');
+video.addEventListener('seeked', () => { if(!$('#fuseRow2').hidden) fuseFrameInfo(); });

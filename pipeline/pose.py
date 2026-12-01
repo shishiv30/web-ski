@@ -1,6 +1,6 @@
 # /// script
 # requires-python = ">=3.10,<3.13"
-# dependencies = ["mediapipe>=0.10.14", "opencv-python-headless", "numpy"]
+# dependencies = ["mediapipe>=0.10.14", "opencv-python-headless", "numpy", "ultralytics>=8.3"]
 # ///
 """
 Per-frame pose metadata for a long / high-resolution video (faster than analysing in the browser), same format as the
@@ -8,6 +8,8 @@ analyzer page's "Export metadata (JSON)".
 
   uv run pipeline/pose.py VIDEO                 whole video
   uv run pipeline/pose.py VIDEO 0 300           frames 0–300 only (trial run → VIDEO_0-300.pose.json)
+  uv run pipeline/pose.py VIDEO --person NAME   use NAME's own skeleton model (record/NAME/training/model.pt, made by
+                                                pipeline/train_person.py or the page's 🏋 Train), MediaPipe as fallback
 
 Where to look: VIDEO.track.json (pipeline/track.py) + the boxes you drew in the analyzer page (they win).
 Per frame: crop a square around the skier from a half-resolution decode → MediaPipe Pose → 33 landmarks in source pixels.
@@ -95,7 +97,7 @@ def center_dist(a, b):
     return np.hypot((a[0] + a[2]) / 2 - (b[0] + b[2]) / 2, (a[1] + a[3]) / 2 - (b[1] + b[3]) / 2)
 
 
-def main(path, f_from=None, f_to=None):
+def main(path, f_from=None, f_to=None, person=None):
     path = Path(path).expanduser().resolve(); name = path.stem
     info = probe(path)
     W, H, FPS = info["width"], info["height"], info["fps"]
@@ -110,6 +112,14 @@ def main(path, f_from=None, f_to=None):
         print("downloading pose model…"); urllib.request.urlretrieve(MODEL_URL, MODEL)
     import mediapipe as mp
     from mediapipe.tasks.python import vision, BaseOptions
+    pm = None
+    if person:
+        pmodel = Path(__file__).resolve().parent.parent / "record" / person / "training" / "model.pt"
+        if not pmodel.exists(): raise SystemExit(f"no trained model for {person}: {pmodel} (train it first)")
+        from ultralytics import YOLO
+        import torch
+        pm = YOLO(str(pmodel)); pdev = "mps" if torch.backends.mps.is_available() else ("cuda:0" if torch.cuda.is_available() else "cpu")
+        print(f"using {person}'s model ({pmodel.relative_to(pmodel.parents[3])}), MediaPipe as fallback")
     lmk = vision.PoseLandmarker.create_from_options(vision.PoseLandmarkerOptions(
         base_options=BaseOptions(model_asset_path=str(MODEL)), running_mode=vision.RunningMode.IMAGE, num_poses=1,
         min_pose_detection_confidence=0.3, min_pose_presence_confidence=0.3, min_tracking_confidence=0.3))
@@ -121,7 +131,7 @@ def main(path, f_from=None, f_to=None):
     p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=DW * DH * 3)
     nbytes = DW * DH * 3
     frames, prev = [], None
-    stats = dict(det=0, small=0, none=0)
+    stats = dict(det=0, small=0, none=0); used = dict(person=0, mediapipe=0)
     for n in range(a, b):
         raw = p.stdout.read(nbytes)
         if len(raw) < nbytes: break
@@ -144,10 +154,19 @@ def main(path, f_from=None, f_to=None):
             k = 384 / s
             M = np.float32([[k, 0, -sx * k], [0, k, -sy * k]])        # affine the square region straight to 384×384, black outside the frame
             crop = cv2.warpAffine(img, M, (384, 384), flags=cv2.INTER_AREA if k < 1 else cv2.INTER_LINEAR, borderValue=(0, 0, 0))
-            if True:
-                r = lmk.detect(mp.Image(image_format=mp.ImageFormat.SRGB, data=crop))
-                if r.pose_landmarks:
+            cands = []
+            if pm is not None:       # the skier's own model first
+                pr = pm.predict(crop, imgsz=384, conf=0.4, verbose=False, device=pdev)[0]
+                if pr.keypoints is not None and len(pr.boxes):
+                    j = int(pr.boxes.conf.argmax()); xy = pr.keypoints.xy[j].cpu().numpy()
+                    kc = pr.keypoints.conf[j].cpu().numpy() if pr.keypoints.conf is not None else np.ones(len(xy))
+                    cands.append(("person", [[round(float(sx + x / k) * 2, 1), round(float(sy + y / k) * 2, 1), round(float(c), 2)] for (x, y), c in zip(xy, kc)]))
+            for src_model, lm in cands + [("mediapipe", None)]:
+                if lm is None:
+                    r = lmk.detect(mp.Image(image_format=mp.ImageFormat.SRGB, data=crop))
+                    if not r.pose_landmarks: break
                     lm = [[round((sx + l.x * s) * 2, 1), round((sy + l.y * s) * 2, 1), round(float(l.visibility), 2)] for l in r.pose_landmarks[0]]
+                if True:
                     score = float(np.mean([lm[i][2] for i in CORE]))
                     pb = lm_box(lm)
                     ok = score >= 0.4 and pb is not None
@@ -155,8 +174,10 @@ def main(path, f_from=None, f_to=None):
                     if ok:
                         hpx = pb[3] - pb[1]
                         rec.update(src="small" if hpx < SMALL_FRAC * H else "det", lm=lm, box=[round(v) for v in pb], score=round(score, 2))
+                        if pm is not None: rec["model"] = src_model; used[src_model] += 1
                         pad = 0.12 * max(pb[2] - pb[0], hpx)
                         prev = [pb[0] - pad, pb[1] - pad, pb[2] + pad, pb[3] + pad]
+                        break
             if rec["src"] == "none":
                 prev = None
                 if det is not None: rec["box"] = [round(v) for v in det]
@@ -180,8 +201,13 @@ def main(path, f_from=None, f_to=None):
                 if k in old: meta[k] = old[k]
         except Exception: pass
     dst.write_text(json.dumps(meta, ensure_ascii=False, separators=(",", ":")))
-    print(f"done → {dst}  frames {len(frames)}  det {stats['det']}  small {stats['small']}  none {stats['none']}")
+    print(f"done → {dst}  frames {len(frames)}  det {stats['det']}  small {stats['small']}  none {stats['none']}"
+          + (f"  · {person}'s model {used['person']}, MediaPipe {used['mediapipe']}" if pm is not None else ""))
 
 
 if __name__ == "__main__":
-    main(*sys.argv[1:4])
+    argv = sys.argv[1:]; person = None
+    if "--person" in argv:
+        k = argv.index("--person"); person = argv[k + 1] if k + 1 < len(argv) else None; del argv[k:k + 2]
+        if not person: raise SystemExit("--person needs a name")
+    main(*argv[:3], person=person)

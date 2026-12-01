@@ -58,3 +58,7 @@ node_modules/
 .idea/
 .vscode/
 .claude/
+
+# your videos + metadata, skier profiles and training data
+video/
+record/

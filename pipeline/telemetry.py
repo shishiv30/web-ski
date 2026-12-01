@@ -7,6 +7,8 @@ Read GoPro built-in telemetry (GPMF: GPS 10 Hz, accelerometer/gyro ~200 Hz), ali
 
   uv run pipeline/telemetry.py VIDEO [--meta VIDEO.json]   → adds the "tele" field to the metadata (a VIDEO.json.bak copy is kept first;
                                                          everything else in the file, your annotations included, is left as is)
+  uv run pipeline/telemetry.py CLIP --source FULL.MP4 --offset SEC
+        a clip cut from a GoPro video loses the telemetry track: read it from the original instead, CLIP frame 0 = SEC seconds into it
 Only for cameras that record GPMF (GoPro HERO5 and later). Without it the analyzer estimates speed from the picture.
 
 Per-frame fields (null where there is no data):
@@ -68,20 +70,25 @@ def timeline(chunks):
     return np.concatenate(ts), np.concatenate(vs)
 
 
-def main(path, meta_p=None):
+def probe_duration(p):
+    return float(subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", str(p)], capture_output=True, text=True).stdout.strip())
+
+
+def main(path, meta_p=None, source=None, offset=0.0):
     path = Path(path).expanduser().resolve()
+    src = Path(source).expanduser().resolve() if source else path
     meta_p = Path(meta_p).expanduser() if meta_p else path.with_suffix(".json")
     if not meta_p.exists(): raise SystemExit(f"{meta_p} not found: export the metadata from the analyzer page (or run pose.py) first")
     meta = json.loads(meta_p.read_text())
     fps, N = meta["video"]["fps"], meta["video"]["frames"]
-    raw = subprocess.run(["ffmpeg", "-v", "error", "-i", str(path), "-map", "0:d:m:handler_name:GoPro MET", "-c", "copy", "-f", "data", "-"],
+    raw = subprocess.run(["ffmpeg", "-v", "error", "-i", str(src), "-map", "0:d:m:handler_name:GoPro MET", "-c", "copy", "-f", "data", "-"],
                          capture_output=True).stdout
     if not raw:
-        raw = subprocess.run(["ffmpeg", "-v", "error", "-i", str(path), "-map", "0:3", "-c", "copy", "-f", "data", "-"], capture_output=True).stdout
-    if not raw: raise SystemExit("no GoPro GPMF telemetry track in this video")
+        raw = subprocess.run(["ffmpeg", "-v", "error", "-i", str(src), "-map", "0:3", "-c", "copy", "-f", "data", "-"], capture_output=True).stdout
+    if not raw: raise SystemExit(f"no GoPro GPMF telemetry track in {src.name}" + ("" if source else " (a cut clip? use --source ORIGINAL --offset SEC)"))
     S, nsec = parse(raw)
-    dur = meta["video"]["duration"]; k_t = dur / max(1, nsec)          # real seconds per telemetry block (≈1.001)
-    tf = np.arange(N) / fps
+    dur = probe_duration(src) if source else meta["video"]["duration"]; k_t = dur / max(1, nsec)   # real seconds per telemetry block (≈1.001)
+    tf = offset + np.arange(N) / fps                                     # this video's frames on the source's clock
 
     # ---- GPS ----
     good = [(s, d, f, p) for s, d, f, p in S['GPS5'] if f == 3 and (p or 99) < 5]
@@ -89,6 +96,11 @@ def main(path, meta_p=None):
     gt = gt * k_t
     ok = (np.abs(gv5[:, 0]) > 1) & (np.abs(gv5[:, 1]) > 1) if len(gv5) else np.array([], bool)
     gt, gv5 = gt[ok], gv5[ok]
+    # drop wild fixes (e.g. a first fix 1500 km away): more than 30 km from the track's median position
+    if len(gv5) > 10:
+        mlat, mlon = np.median(gv5[:, 0]), np.median(gv5[:, 1])
+        far = np.hypot((gv5[:, 0] - mlat) * 111e3, (gv5[:, 1] - mlon) * 111e3 * math.cos(math.radians(mlat))) > 30e3
+        gt, gv5 = gt[~far], gv5[~far]
     # drop position spikes (speed between neighbours > 40 m/s)
     lat, lon, alt, sp3 = gv5[:, 0], gv5[:, 1], gv5[:, 2], gv5[:, 4]
     R = 6371000.0
@@ -134,7 +146,7 @@ def main(path, meta_p=None):
     vib_f = np.interp(tf, at, vib)
 
     r = lambda a, d: [None if not np.isfinite(x) else round(float(x), d) for x in a]
-    meta["tele"] = dict(desc="GoPro built-in telemetry (GPMF), aligned to video frames: gv=GPS 3D speed m/s, alt=altitude m, gd=cumulative horizontal distance m, course=heading °, yaw=cumulative camera rotation about vertical ° (right positive, drifts), vib=body high-frequency vibration m/s²",
+    meta["tele"] = dict(**({"source": src.name, "offset": offset} if source else {}), desc="GoPro built-in telemetry (GPMF), aligned to video frames: gv=GPS 3D speed m/s, alt=altitude m, gd=cumulative horizontal distance m, course=heading °, yaw=cumulative camera rotation about vertical ° (right positive, drifts), vib=body high-frequency vibration m/s²",
                         gps_from=float(gt[0]) if len(gt) else None, gps_to=float(gt[-1]) if len(gt) else None,
                         gv=r(gv_f, 3), alt=r(alt_f, 2), gd=r(gd_f, 2), course=r(course_f, 2), yaw=r(yaw_f, 2), vib=r(vib_f, 3))
     bak = meta_p.with_name(meta_p.name + ".bak")
@@ -144,7 +156,8 @@ def main(path, meta_p=None):
     meta_p.write_text(json.dumps(meta, ensure_ascii=False, separators=(",", ":")))
     g = gv_f[~np.isnan(gv_f)]
     print(f"done → {meta_p}")
-    print(f"  GPS {gt[0]:.1f}–{gt[-1]:.1f}s  distance {gdist[-1]:.0f} m  speed integral {np.nansum(gv_f) / fps:.0f} m  avg {g.mean() * 3.6:.1f} km/h  max {g.max() * 3.6:.1f} km/h  drop {alt[0] - alt[-1]:.0f} m")
+    gd_ok, al_ok = gd_f[~np.isnan(gd_f)], alt_f[~np.isnan(alt_f)]      # this video's frames only (a clip: its part of the source)
+    print(f"  GPS {gt[0]:.1f}–{gt[-1]:.1f}s of {src.name}  distance {gd_ok[-1] - gd_ok[0]:.0f} m  speed integral {np.nansum(gv_f) / fps:.0f} m  avg {g.mean() * 3.6:.1f} km/h  max {g.max() * 3.6:.1f} km/h  drop {al_ok[0] - al_ok[-1]:.0f} m")
     print(f"  IMU {fs_a:.0f}Hz  yaw range {np.nanmin(yaw_f):.0f}~{np.nanmax(yaw_f):.0f}°  vib median {np.median(vib_f):.2f}")
 
 
@@ -152,4 +165,6 @@ if __name__ == "__main__":
     import argparse
     ap = argparse.ArgumentParser(description="GoPro GPMF telemetry → metadata 'tele' field.")
     ap.add_argument("video"); ap.add_argument("--meta")
-    a = ap.parse_args(); main(a.video, a.meta)
+    ap.add_argument("--source", help="read the telemetry from this original video (VIDEO is a clip cut from it)")
+    ap.add_argument("--offset", type=float, default=0.0, help="with --source: seconds into the source where VIDEO's frame 0 is")
+    a = ap.parse_args(); main(a.video, a.meta, a.source, a.offset)
